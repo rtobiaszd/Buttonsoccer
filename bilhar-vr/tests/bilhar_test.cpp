@@ -1,0 +1,179 @@
+// Testes de fisica/regras do Bilhar VR no host: g++ -std=c++17 -I app/src/main/cpp tests/bilhar_test.cpp -o /tmp/bilhar_test && /tmp/bilhar_test
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include "bilhar.hpp"
+
+using namespace bv;
+
+static Ball& byNumber(Table& t, int n) {
+  for (auto& b : t.balls) if (b.number == n) return b;
+  return t.balls[0];
+}
+static void runUntilStop(Table& t, float maxSec = 30.0f) {
+  for (float s = 0; s < maxSec; s += 1.0f / 60.0f)
+    if (t.step(1.0f / 60.0f)) return;
+}
+
+int main() {
+  int passed = 0;
+  auto check = [&](bool cond, const char* name) {
+    if (!cond) { std::printf("FALHOU: %s\n", name); return 1; }
+    std::printf("ok: %s\n", name);
+    passed++;
+    return 0;
+  };
+  int fails = 0;
+
+  // 1. Setup dos modos
+  {
+    Match m; m.start(kPool8);
+    fails += check(m.table.balls.size() == 16, "pool: 16 bolas");
+    m.start(kSinuca);
+    fails += check(m.table.balls.size() == 16 && m.table.hasPockets(), "sinuca: 15 + branca com cacapas");
+    m.start(kCarom);
+    fails += check(m.table.balls.size() == 3 && !m.table.hasPockets(), "carambola: 3 bolas sem cacapa");
+    m.start(kFree);
+    fails += check(m.table.activeObjects() == 15, "treino: 15 bolas");
+  }
+
+  // 2. Tacada move a branca e para pelo atrito
+  {
+    Match m; m.start(kFree);
+    float z0 = m.table.cue().z;
+    m.table.shoot(0, 1, 0.4f, 0);
+    runUntilStop(m.table);
+    fails += check(m.table.cue().z > z0 + 0.2f || !m.table.cue().active,
+                   "tacada desloca a branca");
+    fails += check(m.table.allStopped(), "bolas param pelo atrito");
+  }
+
+  // 3. Colisao transfere momento
+  {
+    Table t; t.setup(kFree);
+    for (auto& b : t.balls) if (b.number > 1) b.active = false;
+    t.balls[1].x = 0; t.balls[1].z = 0;
+    t.cue().x = 0; t.cue().z = -0.5f;
+    t.shoot(0, 1, 0.5f, 0);
+    float maxZ = 0;
+    for (int i = 0; i < 1800; i++) {
+      maxZ = std::max(maxZ, t.balls[1].z);
+      if (t.step(1.0f / 60.0f)) break;
+    }
+    fails += check(maxZ > 0.5f, "colisao empurra a bola alvo");
+    fails += check(t.ev.firstContact == 1, "primeiro contato registrado");
+  }
+
+  // 4. Cacapa captura e regra da sinuca pontua pelo numero
+  {
+    Match m; m.start(kSinuca);
+    for (auto& b : m.table.balls) if (b.number != 0 && b.number != 7) b.active = false;
+    Ball& seven = byNumber(m.table, 7);
+    seven.x = kHalfW - 0.10f; seven.z = kHalfL - 0.10f;
+    m.table.cue().x = seven.x - 0.45f; m.table.cue().z = seven.z - 0.45f;
+    m.table.shoot(1, 1, 0.55f, 0);
+    runUntilStop(m.table);
+    std::string msg = m.resolveShot();
+    fails += check(!seven.active && m.score[0] == 7 && m.turn == 0,
+                   "sinuca: encaçapar a 7 vale 7 e mantem a vez");
+    (void)msg;
+  }
+
+  // 5. Falta: branca encaçapada na sinuca tira 4 e repoe
+  {
+    Match m; m.start(kSinuca);
+    m.score[0] = 10;
+    m.table.cue().x = kHalfW - 0.25f; m.table.cue().z = kHalfL - 0.25f;
+    m.table.shoot(1, 1, 0.6f, 0);
+    runUntilStop(m.table);
+    m.resolveShot();
+    fails += check(m.score[0] == 6 && m.table.cue().active && m.turn == 1,
+                   "sinuca: falta da branca -4, repoe e passa a vez");
+  }
+
+  // 6. Pool: grupo definido e bola 8 antes da hora perde
+  {
+    Match m; m.start(kPool8);
+    for (auto& b : m.table.balls) if (b.number != 0 && b.number != 3 && b.number != 8) b.active = false;
+    Ball& three = byNumber(m.table, 3);
+    three.x = kHalfW - 0.10f; three.z = kHalfL - 0.10f;
+    m.table.cue().x = three.x - 0.45f; m.table.cue().z = three.z - 0.45f;
+    m.table.shoot(1, 1, 0.55f, 0);
+    runUntilStop(m.table);
+    m.resolveShot();
+    fails += check(m.group[0] == 0 && m.group[1] == 1 && m.turn == 0,
+                   "pool: grupo lisa definido e continua");
+    // Agora encaçapa a 8 com bola do grupo ainda na mesa? Nao ha: resta so a 8.
+    Ball& eight = byNumber(m.table, 8);
+    eight.x = kHalfW - 0.10f; eight.z = kHalfL - 0.10f;
+    m.table.cue().x = eight.x - 0.45f; m.table.cue().z = eight.z - 0.45f;
+    m.table.shoot(1, 1, 0.55f, 0);
+    runUntilStop(m.table);
+    m.resolveShot();
+    fails += check(m.over && m.winner == 0, "pool: bola 8 no fim vence");
+  }
+  {
+    Match m; m.start(kPool8);
+    Ball& eight = byNumber(m.table, 8);
+    eight.x = kHalfW - 0.10f; eight.z = kHalfL - 0.10f;
+    m.table.cue().x = eight.x - 0.45f; m.table.cue().z = eight.z - 0.45f;
+    m.table.shoot(1, 1, 0.55f, 0);
+    runUntilStop(m.table);
+    m.resolveShot();
+    fails += check(m.over && m.winner == 1, "pool: bola 8 antes da hora perde");
+  }
+
+  // 7. Carambola: ponto exige 3 tabelas antes da segunda bola
+  {
+    Match m; m.start(kCarom);
+    m.table.ev.hitRed = m.table.ev.hitYellow = true;
+    m.table.ev.cushionsBeforeSecond = 3;
+    m.resolveShot();
+    fails += check(m.score[0] == 1 && m.turn == 0, "carambola: ponto com 3 tabelas");
+    Match m2; m2.start(kCarom);
+    m2.table.ev.hitRed = m2.table.ev.hitYellow = true;
+    m2.table.ev.cushionsBeforeSecond = 2;
+    m2.resolveShot();
+    fails += check(m2.score[0] == 0 && m2.turn == 1, "carambola: sem 3 tabelas nao pontua");
+  }
+
+  // 8. Tabela rebate e efeito curva a trajetoria
+  {
+    Table t; t.setup(kCarom);
+    t.cue().x = 0; t.cue().z = 0;
+    t.balls[1].active = t.balls[2].active = false;
+    t.shoot(1, 0, 0.5f, 0);
+    runUntilStop(t);
+    fails += check(t.ev.cushions >= 1, "tabela rebate a branca");
+    Table t2; t2.setup(kCarom);
+    t2.cue().x = 0; t2.cue().z = -1.0f;
+    t2.balls[1].active = t2.balls[2].active = false;
+    t2.shoot(0, 1, 0.45f, 1.0f);
+    for (int i = 0; i < 40; i++) t2.step(1.0f / 60.0f);
+    fails += check(std::fabs(t2.cue().x) > 0.01f, "efeito lateral curva a branca");
+  }
+
+  // 9. IA escolhe tacada valida
+  {
+    Match m; m.start(kPool8);
+    m.turn = 1;
+    AiShot s = aiChooseShot(m, 0.01f);
+    fails += check(s.valid && s.power > 0 && s.power <= 1.0f, "IA escolhe tacada");
+    Match c; c.start(kCarom); c.turn = 1;
+    fails += check(aiChooseShot(c, 0).valid, "IA carambola escolhe tacada");
+  }
+
+  // 10. Progressao de tacos: compra sequencial e atributos
+  {
+    Progression p;
+    fails += check(!p.buyNext(), "sem moedas nao desbloqueia");
+    p.award(150);
+    fails += check(p.buyNext() && p.unlocked == 1 && p.coins == 0, "madeira por 150 moedas");
+    fails += check(p.powerScale() > 1.0f && p.aimErrorScale() < 1.15f,
+                   "atributos melhoram com material");
+    fails += check(!p.equip(5) && p.equip(0), "equipar so desbloqueado");
+  }
+
+  std::printf("%s: %d testes passaram, %d falhas\n", fails ? "FALHA" : "OK", passed, fails);
+  return fails ? 1 : 0;
+}

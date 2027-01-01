@@ -1,0 +1,1546 @@
+// Bilhar VR — sinuca/bilhar OpenXR nativo para Meta Quest (sideload).
+// Modos: sinuca brasileira, pool 8-ball, carambola 3 tabelas e treino,
+// contra IA ou dois Quest na mesma rede Wi-Fi, sem servidor externo.
+// Jogo original inspirado no genero; sem assets/nome/arte de terceiros.
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_OPENGL_ES
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <android/window.h>
+#include <android_native_app_glue.h>
+#include <ifaddrs.h>
+#include <jni.h>
+#include <net/if.h>
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "bilhar.hpp"
+#include "net.hpp"
+#include "render.hpp"
+
+namespace {
+
+constexpr float kTableY = 0.80f;
+constexpr float kTableZ = -1.25f;
+
+double nowSec() {
+  using namespace std::chrono;
+  return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
+}
+
+enum Screen { kMenu, kPlay, kCollection };
+enum Role { kSolo, kVsAi, kHost, kGuest };
+enum Phase { kAim, kMoving, kAiWait, kOver };
+
+struct Ray { Vec3 origin; Vec3 dir; bool valid = false; };
+
+struct Game {
+  bv::Match match;
+  Screen screen = kMenu;
+  Role role = kSolo;
+  Phase phase = kAim;
+  int gameMode = bv::kSinuca;  // tipo escolhido no menu
+  std::string message = "ESCOLHA UM MODO";
+  // Mira/tacada
+  bool aiming = false;
+  int aimHand = -1;
+  float aimDx = 0, aimDz = 1;       // direcao da tacada (fisica)
+  float aimStartX = 0, aimStartZ = 0, aimCurX = 0, aimCurZ = 0;
+  float power = 0, spin = 0;
+  float aiTimer = 0;
+  // Rede
+  bvnet::Udp udp;
+  double lastBeacon = 0, lastStateSent = 0, lastPeerPacket = 0;
+  int stateSeq = 0, lastSeqSeen = -1;
+  bool guestConnected = false;
+  std::string localIp;
+  int guestMaterial = 0;
+  // Animacoes
+  struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size; Color color; };
+  struct RingFx { float x, z, age, strength; };
+  std::vector<Particle> particles;
+  std::vector<RingFx> rings;
+  float pocketAnim = 0;
+  float renderX[16], renderZ[16];
+  bool renderActive[16];
+  std::mt19937 rng{std::random_device{}()};
+  // Progressao (moedas/materiais de taco, carteira futura compartilhada)
+  bv::Progression prog;
+  std::string savePath;
+  bool matchAwarded = false;
+
+  struct Pulse { int hand; float amplitude; float durationSec; };
+  std::vector<Pulse> pulses;
+  void pulse(int hand, float amplitude, float durationSec) {
+    pulses.push_back({hand, amplitude, durationSec});
+  }
+
+  bool isGuest() const { return role == kGuest; }
+  int myTurnIndex() const { return isGuest() ? 1 : 0; }
+  bool myTurn() const {
+    if (role == kSolo) return true;
+    return match.turn == myTurnIndex();
+  }
+
+  void loadProg() {
+    if (savePath.empty()) return;
+    FILE* f = fopen(savePath.c_str(), "r");
+    if (!f) return;
+    int c = 0, u = 0, e = 0;
+    if (fscanf(f, "%d %d %d", &c, &u, &e) == 3) {
+      prog.coins = std::max(0, c);
+      prog.unlocked = std::max(0, std::min(bv::kCueMaterialCount - 1, u));
+      prog.equipped = std::max(0, std::min(prog.unlocked, e));
+    }
+    fclose(f);
+  }
+  void saveProg() {
+    if (savePath.empty()) return;
+    FILE* f = fopen(savePath.c_str(), "w");
+    if (!f) return;
+    fprintf(f, "%d %d %d\n", prog.coins, prog.unlocked, prog.equipped);
+    fclose(f);
+  }
+
+  void startMatch(int mode, Role r) {
+    gameMode = mode;
+    role = r;
+    screen = kPlay;
+    match.start(mode);
+    phase = kAim;
+    aiming = false;
+    matchAwarded = false;
+    guestConnected = (r != kGuest);
+    syncRender(true);
+    message = r == kGuest ? "PROCURANDO SALA NA REDE..."
+              : r == kHost ? "SALA CRIADA. AGUARDANDO O OUTRO QUEST"
+                           : "SUA VEZ. MIRE E TAQUE!";
+    if (r == kHost || r == kGuest) {
+      udp.open();
+      lastBeacon = 0;
+      lastPeerPacket = nowSec();
+    } else {
+      udp.close();
+    }
+  }
+  void toMenu() {
+    screen = kMenu;
+    role = kSolo;
+    aiming = false;
+    udp.close();
+    message = "ESCOLHA UM MODO";
+  }
+  void syncRender(bool snap = false) {
+    for (size_t i = 0; i < match.table.balls.size() && i < 16; i++) {
+      auto& b = match.table.balls[i];
+      if (snap || !renderActive[i]) { renderX[i] = b.x; renderZ[i] = b.z; }
+      renderActive[i] = b.active;
+    }
+  }
+
+  void awardCoins(int n, const char* why) {
+    if (n <= 0) return;
+    prog.award(n);
+    saveProg();
+    (void)why;
+  }
+
+  void spawnImpactFx(float x, float z, float strength) {
+    rings.push_back({x, z, 0, strength});
+    int n = std::min(14, 4 + (int)(strength * 5));
+    std::uniform_real_distribution<float> ang(0, 6.283f), spd(0.15f, 0.55f);
+    for (int i = 0; i < n; i++) {
+      float a = ang(rng), s = spd(rng) * std::min(1.6f, strength);
+      particles.push_back({x, kTableY + 0.03f, z, std::cos(a) * s, 0.55f + s,
+                           std::sin(a) * s, 0, 0.45f, 0.008f,
+                           {0.98f, 0.90f, 0.55f}});
+    }
+  }
+  void spawnPocketFx(float x, float z) {
+    pocketAnim = 1.0f;
+    std::uniform_real_distribution<float> ang(0, 6.283f), spd(0.2f, 0.8f);
+    const Color cols[4] = {{0.98f,0.80f,0.15f},{0.15f,0.75f,0.35f},
+                           {0.20f,0.45f,0.95f},{0.92f,0.25f,0.30f}};
+    for (int i = 0; i < 36; i++) {
+      float a = ang(rng), s = spd(rng);
+      particles.push_back({x, kTableY + 0.05f, z, std::cos(a) * s, 1.1f + s,
+                           std::sin(a) * s, 0, 0.9f, 0.011f, cols[i % 4]});
+    }
+  }
+
+  // Tacada local (solo/IA/host executam; guest envia intencao).
+  void localShoot(float dx, float dz, float power_, float spin_, int hand) {
+    if (phase != kAim || match.over) return;
+    if (role == kGuest) {
+      if (!guestConnected) { message = "AGUARDANDO CONEXAO COM A SALA"; return; }
+      char buf[128];
+      snprintf(buf, sizeof(buf), "BVSHOT %.4f %.4f %.3f %.3f", dx, dz, power_, spin_);
+      udp.sendPeer(buf);
+      phase = kMoving;
+      pulse(hand, 0.4f + power_ * 0.5f, 0.08f);
+      return;
+    }
+    match.table.shoot(dx, dz, power_, spin_, prog.powerScale());
+    phase = kMoving;
+    pulse(hand, 0.35f + power_ * 0.6f, 0.07f + power_ * 0.08f);
+    message = "TACADA!";
+  }
+
+  void onShotFinished() {
+    int beforeScore = match.score[0] + match.score[1];
+    int pocketedObjs = 0;
+    for (int n : match.table.ev.pocketed) if (n != 0) pocketedObjs++;
+    std::string msg = match.resolveShot();
+    message = msg;
+    if (pocketedObjs > 0) {
+      pulse(-1, 0.8f, 0.16f);
+      if (role != kGuest) awardCoins(pocketedObjs * 5, "encacapar");
+    }
+    if (match.table.mode == bv::kCarom && match.score[0] + match.score[1] > beforeScore &&
+        role != kGuest)
+      awardCoins(10, "carambola");
+    if (match.over) {
+      phase = kOver;
+      if (!matchAwarded && role != kGuest) {
+        matchAwarded = true;
+        awardCoins(30, "partida completa");
+        if (match.winner == 0) awardCoins(50, "vitoria");
+        else if (match.winner < 0) awardCoins(20, "empate");
+      }
+      if (match.winner == myTurnIndex()) pulse(-1, 1.0f, 0.35f);
+    } else if (role == kVsAi && match.turn == 1) {
+      phase = kAiWait;
+      aiTimer = 1.1f;
+      message = "VEZ DA IA";
+    } else {
+      phase = kAim;
+      if (role != kSolo)
+        message = myTurn() ? "SUA VEZ. MIRE E TAQUE!" : "VEZ DO OUTRO JOGADOR";
+    }
+    syncRender();
+  }
+
+  void aiShoot() {
+    std::uniform_real_distribution<float> err(-0.035f, 0.035f);
+    bv::AiShot s = bv::aiChooseShot(match, err(rng));
+    match.table.shoot(s.dx, s.dz, s.power, 0, 1.0f);
+    phase = kMoving;
+    message = "IA TAQUOU";
+  }
+
+  void requestReset() {
+    if (screen != kPlay) return;
+    if (role == kGuest) { udp.sendPeer("BVRESET"); return; }
+    Role r = role;
+    bool wasGuest = guestConnected;
+    startMatch(gameMode, r);
+    guestConnected = wasGuest;
+    message = "PARTIDA REINICIADA";
+    if (role == kHost) sendState();
+  }
+
+  // ---------- rede local ----------
+  void sendState() {
+    if (role != kHost || !udp.hasPeer) return;
+    std::string s = "BVSTATE ";
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%d %d %d %d %d %d %d %d %d %d %zu",
+             ++stateSeq, match.table.mode, match.turn, match.score[0], match.score[1],
+             match.group[0], match.group[1], match.over ? 1 : 0, match.winner,
+             prog.equipped, match.table.balls.size());
+    s += buf;
+    for (auto& b : match.table.balls) {
+      snprintf(buf, sizeof(buf), " %d %.4f %.4f %d", b.number, b.x, b.z, b.active ? 1 : 0);
+      s += buf;
+    }
+    s += " |";
+    s += message;
+    udp.sendPeer(s);
+    lastStateSent = nowSec();
+  }
+
+  void applyState(const std::string& msg) {
+    // BVSTATE seq mode turn s0 s1 g0 g1 over winner material count (num x z ativo)* |mensagem
+    const char* p = msg.c_str() + 8;
+    int seq, mode, turn, s0, s1, g0, g1, over, winner, material;
+    size_t count;
+    int used = 0;
+    if (sscanf(p, "%d %d %d %d %d %d %d %d %d %d %zu%n", &seq, &mode, &turn, &s0, &s1,
+               &g0, &g1, &over, &winner, &material, &count, &used) != 11)
+      return;
+    if (seq <= lastSeqSeen && lastSeqSeen >= 0 && seq > 0 && lastSeqSeen - seq < 1000) {
+      // pacote velho/duplicado: ignora (seq reinicia em nova sala)
+      if (guestConnected) return;
+    }
+    lastSeqSeen = seq;
+    p += used;
+    if (match.table.mode != mode || match.table.balls.size() != count)
+      match.start(mode);
+    gameMode = mode;
+    match.turn = turn;
+    match.score[0] = s0; match.score[1] = s1;
+    match.group[0] = g0; match.group[1] = g1;
+    match.over = over != 0;
+    match.winner = winner;
+    guestMaterial = material;
+    for (size_t i = 0; i < count && i < match.table.balls.size(); i++) {
+      int num, active; float x, z;
+      if (sscanf(p, " %d %f %f %d%n", &num, &x, &z, &active, &used) != 4) break;
+      p += used;
+      auto& b = match.table.balls[i];
+      bool wasActive = b.active;
+      b.number = num; b.x = x; b.z = z; b.active = active != 0;
+      b.vx = b.vz = 0;
+      if (wasActive && !b.active && num != 0) spawnPocketFx(renderX[i], renderZ[i]);
+      if (!wasActive && b.active) { renderX[i] = x; renderZ[i] = z; }
+    }
+    const char* bar = std::strchr(p, '|');
+    if (bar && bar[1]) message = bar + 1;
+    bool first = !guestConnected;
+    guestConnected = true;
+    lastPeerPacket = nowSec();
+    if (first) syncRender(true);
+    phase = match.over ? kOver : kAim;
+  }
+
+  void updateNet(double now) {
+    if (role != kHost && role != kGuest) return;
+    if (!udp.isOpen()) udp.open();
+    std::string msg;
+    sockaddr_in from{};
+    while (udp.poll(msg, from)) {
+      if (role == kHost) {
+        if (msg.rfind("BVJOIN", 0) == 0) {
+          bool isNew = !udp.hasPeer || !bvnet::sameAddr(from, udp.peer);
+          udp.peer = from; udp.hasPeer = true;
+          guestConnected = true;
+          lastPeerPacket = now;
+          int gm = 0;
+          sscanf(msg.c_str(), "BVJOIN %d", &gm);
+          guestMaterial = gm;
+          if (isNew) {
+            message = "OUTRO QUEST CONECTOU. SUA VEZ!";
+            pulse(-1, 0.7f, 0.15f);
+          }
+          sendState();
+        } else if (msg.rfind("BVSHOT", 0) == 0 && match.turn == 1 && phase == kAim &&
+                   !match.over) {
+          float dx, dz, pw, sp;
+          if (sscanf(msg.c_str(), "BVSHOT %f %f %f %f", &dx, &dz, &pw, &sp) == 4) {
+            match.table.shoot(dx, dz, std::max(0.0f, std::min(1.0f, pw)),
+                              std::max(-1.0f, std::min(1.0f, sp)), 1.0f);
+            phase = kMoving;
+            message = "OUTRO JOGADOR TAQUOU";
+            lastPeerPacket = now;
+          }
+        } else if (msg.rfind("BVRESET", 0) == 0) {
+          requestReset();
+        }
+      } else {  // guest
+        if (msg.rfind("BVSTATE", 0) == 0) {
+          udp.peer = from; udp.hasPeer = true;
+          applyState(msg);
+        }
+      }
+    }
+    if (role == kHost) {
+      if (!guestConnected && now - lastBeacon > 0.5) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "BVHOST %d %d", gameMode, prog.equipped);
+        udp.broadcast(buf);
+        lastBeacon = now;
+      }
+      if (guestConnected && now - lastStateSent > 1.0 / 30.0) sendState();
+      if (guestConnected && now - lastPeerPacket > 6.0) {
+        guestConnected = false;
+        udp.hasPeer = false;
+        message = "CONEXAO CAIU. AGUARDANDO O OUTRO QUEST";
+      }
+    } else {
+      if (now - lastBeacon > 0.5) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "BVJOIN %d", prog.equipped);
+        if (udp.hasPeer) udp.sendPeer(buf);
+        else udp.broadcast(buf);
+        lastBeacon = now;
+      }
+      if (guestConnected && now - lastPeerPacket > 6.0) {
+        guestConnected = false;
+        udp.hasPeer = false;
+        lastSeqSeen = -1;
+        message = "CONEXAO CAIU. PROCURANDO SALA...";
+      }
+    }
+  }
+
+  void update(float dt) {
+    double now = nowSec();
+    updateNet(now);
+    // Animacoes
+    pocketAnim = std::max(0.0f, pocketAnim - dt * 1.4f);
+    for (auto& p : particles) {
+      p.life += dt;
+      p.vy -= 2.6f * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+      if (p.y < kTableY + 0.01f) { p.y = kTableY + 0.01f; p.vy *= -0.35f; }
+    }
+    particles.erase(std::remove_if(particles.begin(), particles.end(),
+                                   [](const Particle& p) { return p.life > p.maxLife; }),
+                    particles.end());
+    for (auto& r : rings) r.age += dt;
+    rings.erase(std::remove_if(rings.begin(), rings.end(),
+                               [](const RingFx& r) { return r.age > 0.4f; }),
+                rings.end());
+
+    if (screen != kPlay) return;
+    if (role == kGuest) {
+      // Interpola posicoes recebidas do host.
+      float k = std::min(1.0f, dt * 14.0f);
+      for (size_t i = 0; i < match.table.balls.size() && i < 16; i++) {
+        auto& b = match.table.balls[i];
+        renderX[i] += (b.x - renderX[i]) * k;
+        renderZ[i] += (b.z - renderZ[i]) * k;
+        renderActive[i] = b.active;
+      }
+      return;
+    }
+    if (phase == kAiWait) {
+      aiTimer -= dt;
+      if (aiTimer <= 0) aiShoot();
+    }
+    if (phase == kMoving) {
+      bool finished = match.table.step(dt);
+      for (auto& im : match.table.ev.impacts) {
+        spawnImpactFx(im.x, im.z, im.strength);
+        if (im.strength > 0.8f) pulse(-1, std::min(0.7f, im.strength * 0.22f), 0.05f);
+      }
+      match.table.ev.impacts.clear();
+      for (int n : match.table.ev.pocketed) {
+        (void)n;
+        // Posicao aproximada: ultima posicao renderizada da bola some no sync.
+      }
+      syncRender(true);
+      if (finished) {
+        for (int n : match.table.ev.pocketed) {
+          if (n == 0) continue;
+          for (size_t i = 0; i < match.table.balls.size(); i++)
+            if (match.table.balls[i].number == n)
+              spawnPocketFx(renderX[i], renderZ[i]);
+        }
+        onShotFinished();
+      }
+    } else {
+      syncRender(true);
+    }
+  }
+};
+
+std::string localIpAddress() {
+  ifaddrs* ifs = nullptr;
+  std::string result;
+  if (getifaddrs(&ifs) == 0) {
+    for (ifaddrs* i = ifs; i; i = i->ifa_next) {
+      if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+      if (i->ifa_flags & IFF_LOOPBACK) continue;
+      char buf[INET_ADDRSTRLEN];
+      auto* sin = (sockaddr_in*)i->ifa_addr;
+      if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+        result = buf;
+        if (std::string(i->ifa_name).find("wlan") != std::string::npos) break;
+      }
+    }
+    freeifaddrs(ifs);
+  }
+  return result;
+}
+
+struct HandInput {
+  Ray ray;
+  bool triggerDown = false, triggerPressed = false, triggerReleased = false;
+  bool gripPressed = false, primaryPressed = false, secondaryPressed = false;
+  bool thumbPressed = false;
+  float triggerValue = 0;
+  float thumbX = 0, thumbY = 0;
+};
+
+constexpr float kMenuZ = -2.05f;
+constexpr float kMenuW = 1.45f, kMenuH = 0.155f;
+
+struct App {
+  Game game;
+  Renderer renderer;
+  float yOffset = 0;
+  int hoverButton = -1;
+  float zoom = 1.0f, zoomTarget = 1.0f;
+  bool passthroughAvailable = false;
+  bool mixedReality = false;
+
+  struct MenuItem { std::string label; int action; float y; };
+  // action: 0..3 modo vs IA/treino, 4 criar sala, 5 entrar, 6 colecao, 7 VR/MR, 8 tipo sala
+  std::vector<MenuItem> menuItems() const {
+    std::vector<MenuItem> items;
+    float y = 1.86f;
+    auto add = [&](const std::string& label, int action) {
+      items.push_back({label, action, y});
+      y -= 0.175f;
+    };
+    add("SINUCA BRASILEIRA VS IA", 0);
+    add("POOL 8-BALL VS IA", 1);
+    add("CARAMBOLA 3 TABELAS VS IA", 2);
+    add("TREINO LIVRE", 3);
+    add(std::string("TIPO DA SALA: ") + bv::modeName(game.gameMode), 8);
+    add("CRIAR SALA (2 JOGADORES)", 4);
+    add("ENTRAR NA SALA", 5);
+    add("COLECAO DE TACOS", 6);
+    add(mixedReality ? "MODO: REALIDADE MISTA" : "MODO: VR COMPLETO", 7);
+    return items;
+  }
+
+  Vec3 physToWorld(float x, float z, float y) const {
+    if (game.isGuest()) { x = -x; z = -z; }
+    return {x, y + yOffset, kTableZ + z};
+  }
+  bool rayToTable(const Ray& ray, float& outX, float& outZ) const {
+    if (std::fabs(ray.dir.y) < 1e-6f) return false;
+    float t = (kTableY - ray.origin.y) / ray.dir.y;
+    if (t < 0) return false;
+    float wx = ray.origin.x + ray.dir.x * t;
+    float wz = ray.origin.z + ray.dir.z * t;
+    float vx = wx / zoom, vz = (wz - kTableZ) / zoom;
+    if (game.isGuest()) { vx = -vx; vz = -vz; }
+    outX = vx; outZ = vz;
+    return true;
+  }
+  bool rayPanel(const Ray& ray, float& outX, float& outY) const {
+    if (std::fabs(ray.dir.z) < 1e-6f) return false;
+    float t = (kMenuZ - ray.origin.z) / ray.dir.z;
+    if (t < 0) return false;
+    outX = (ray.origin.x + ray.dir.x * t) / zoom;
+    outY = kTableY + (ray.origin.y + ray.dir.y * t - kTableY) / zoom;
+    return true;
+  }
+
+  void handleInput(const HandInput hands[2], float dt) {
+    hoverButton = -1;
+    for (int h = 0; h < 2; h++) {
+      float axis = hands[h].thumbY;
+      if (std::fabs(axis) > 0.35f && !game.aiming)
+        zoomTarget = bv::clampZoom(zoomTarget + axis * dt * 0.8f);
+      if (hands[h].thumbPressed) zoomTarget = 1.0f;
+    }
+    zoom += (zoomTarget - zoom) * std::min(1.0f, dt * 5.0f);
+
+    for (int h = 0; h < 2; h++) {
+      const HandInput& in = hands[h];
+      if (!in.ray.valid) continue;
+      if (game.screen == kMenu) {
+        float px, py;
+        if (!rayPanel(in.ray, px, py)) continue;
+        auto items = menuItems();
+        for (size_t i = 0; i < items.size(); i++) {
+          if (std::fabs(px) <= kMenuW * 0.5f &&
+              std::fabs(py - items[i].y) <= kMenuH * 0.5f) {
+            hoverButton = (int)i;
+            if (in.triggerPressed) {
+              game.pulse(h, 0.5f, 0.05f);
+              int a = items[i].action;
+              game.localIp = localIpAddress();
+              if (a >= 0 && a <= 2) game.startMatch(a, kVsAi);
+              else if (a == 3) game.startMatch(bv::kFree, kSolo);
+              else if (a == 4) game.startMatch(game.gameMode, kHost);
+              else if (a == 5) game.startMatch(game.gameMode, kGuest);
+              else if (a == 6) game.screen = kCollection;
+              else if (a == 8) {
+                game.gameMode = (game.gameMode + 1) % 4;
+                game.message = std::string("TIPO DA SALA: ") + bv::modeName(game.gameMode);
+              } else if (a == 7) {
+                if (passthroughAvailable) {
+                  mixedReality = !mixedReality;
+                  game.message = mixedReality ? "REALIDADE MISTA LIGADA" : "MODO VR COMPLETO";
+                } else {
+                  game.message = "REALIDADE MISTA NAO DISPONIVEL NESTE HEADSET";
+                  game.pulse(h, 0.25f, 0.08f);
+                }
+              }
+              return;
+            }
+          }
+        }
+        continue;
+      }
+      if (game.screen == kCollection) {
+        if (in.secondaryPressed) { game.screen = kMenu; return; }
+        float px, py;
+        if (rayPanel(in.ray, px, py) && in.triggerPressed && std::fabs(px) < 0.95f) {
+          for (int i = 0; i < bv::kCueMaterialCount; i++) {
+            float rowY = 1.62f - i * 0.155f;
+            if (std::fabs(py - rowY) <= 0.072f) {
+              if (i <= game.prog.unlocked) {
+                game.prog.equip(i);
+                game.saveProg();
+                game.message = std::string("TACO EQUIPADO: ") + bv::kCueMaterials[i].name;
+                game.pulse(h, 0.5f, 0.05f);
+              } else if (i == game.prog.unlocked + 1) {
+                if (game.prog.buyNext()) {
+                  game.saveProg();
+                  game.message = std::string("DESBLOQUEADO: ") + bv::kCueMaterials[i].name;
+                  game.pulse(h, 0.9f, 0.18f);
+                } else {
+                  game.message = "MOEDAS INSUFICIENTES. JOGUE PARA GANHAR";
+                  game.pulse(h, 0.25f, 0.08f);
+                }
+              } else {
+                game.message = "DESBLOQUEIE O ANTERIOR PRIMEIRO";
+                game.pulse(h, 0.25f, 0.08f);
+              }
+            }
+          }
+        }
+        continue;
+      }
+      // Jogando
+      if (in.secondaryPressed) { game.toMenu(); return; }
+      if (in.gripPressed || in.primaryPressed) game.requestReset();
+      bool canAim = game.myTurn() && game.phase == kAim && !game.match.over &&
+                    game.match.table.cue().active &&
+                    (game.role != kGuest || game.guestConnected) &&
+                    (game.role != kHost || true);
+      float px, pz;
+      if (canAim && rayToTable(in.ray, px, pz)) {
+        // Direcao: da branca para o ponto mirado.
+        float dx = px - game.match.table.cue().x;
+        float dz = pz - game.match.table.cue().z;
+        float len = std::hypot(dx, dz);
+        if (len > 0.03f && !game.aiming) {
+          game.aimDx = dx / len;
+          game.aimDz = dz / len;
+        }
+        if (in.triggerPressed && !game.aiming) {
+          game.aiming = true;
+          game.aimHand = h;
+          game.aimStartX = game.aimCurX = px;
+          game.aimStartZ = game.aimCurZ = pz;
+          game.power = 0;
+          game.pulse(h, 0.3f, 0.03f);
+          game.message = "PUXE O TACO E SOLTE O GATILHO";
+        }
+      }
+      if (game.aiming && game.aimHand == h) {
+        if (rayToTable(in.ray, px, pz)) { game.aimCurX = px; game.aimCurZ = pz; }
+        // Forca: quanto puxou para tras ao longo da direcao da tacada.
+        float pull = (game.aimStartX - game.aimCurX) * game.aimDx +
+                     (game.aimStartZ - game.aimCurZ) * game.aimDz;
+        game.power = std::max(0.0f, std::min(1.0f, pull / 0.38f));
+        game.spin = std::max(-1.0f, std::min(1.0f, in.thumbX));
+        if (in.triggerReleased) {
+          float pw = game.power, sp = game.spin;
+          float dx = game.aimDx, dz = game.aimDz;
+          game.aiming = false;
+          game.power = 0;
+          if (pw < 0.04f) {
+            game.pulse(h, 0.2f, 0.03f);
+            game.message = "TACADA CANCELADA. PUXE MAIS";
+          } else {
+            game.localShoot(dx, dz, pw, sp, h);
+          }
+        }
+      }
+    }
+  }
+
+  void drawScene(const HandInput hands[2]) {
+    Renderer& r = renderer;
+    auto W = [&](float x, float y, float z) { return Vec3{x, y + yOffset, z}; };
+    if (!mixedReality) {
+      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.12f, 0.11f, 0.13f});
+      r.box(W(0, 1.6f, -3.8f), {8, 3.2f, 0.1f}, {0.09f, 0.10f, 0.13f});
+    }
+    drawTable(r, W);
+    drawBalls(r);
+    drawFx(r);
+    if (game.screen == kPlay && game.phase == kAim && game.myTurn() &&
+        game.match.table.cue().active)
+      drawAim(r);
+    drawPanel(r, W);
+    if (game.screen == kMenu) drawMenu(r, W);
+    if (game.screen == kCollection) drawCollection(r, W);
+    // Raios dos controles
+    for (int h = 0; h < 2; h++) {
+      if (!hands[h].ray.valid) continue;
+      Vec3 a = hands[h].ray.origin + Vec3{0, yOffset, 0};
+      Vec3 b = a + hands[h].ray.dir * 2.6f;
+      r.beam(a, b, 0.004f, h == 0 ? Color{0.35f, 0.65f, 0.95f} : Color{0.95f, 0.55f, 0.30f});
+      r.sphere(a, 0.035f, {0.25f, 0.27f, 0.32f});
+    }
+  }
+
+  template <typename WFn>
+  void drawTable(Renderer& r, WFn W) {
+    const float railW = 0.11f;
+    const float tableW = bv::kHalfW * 2 + railW * 2;
+    const float tableL = bv::kHalfL * 2 + railW * 2;
+    Color wood{0.36f, 0.21f, 0.11f}, woodDark{0.24f, 0.14f, 0.07f};
+    Color felt = game.match.table.mode == bv::kPool8
+                     ? Color{0.05f, 0.32f, 0.55f}
+                     : Color{0.05f, 0.42f, 0.22f};
+    Color feltDark = {felt.r * 0.82f, felt.g * 0.82f, felt.b * 0.82f};
+    // Corpo e pernas
+    r.box(W(0, kTableY - 0.09f, kTableZ), {tableW, 0.14f, tableL}, woodDark);
+    for (float sx : {-tableW * 0.42f, tableW * 0.42f})
+      for (float sz : {-tableL * 0.42f, tableL * 0.42f})
+        r.box(W(sx, (kTableY - 0.16f) * 0.5f, kTableZ + sz),
+              {0.13f, kTableY - 0.16f, 0.13f}, woodDark);
+    // Feltro com faixas
+    for (int i = 0; i < 8; i++) {
+      float z0 = -bv::kHalfL + i * (bv::kHalfL * 2 / 8.0f);
+      r.box(W(0, kTableY - 0.005f, kTableZ + z0 + bv::kHalfL / 8.0f),
+            {bv::kHalfW * 2, 0.02f, bv::kHalfL * 2 / 8.0f + 0.002f},
+            i % 2 ? felt : feltDark);
+    }
+    // Tabelas (almofadas) e moldura de madeira
+    float cushionY = kTableY + 0.022f;
+    for (float sx : {-1.0f, 1.0f}) {
+      r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY, kTableZ),
+            {railW, 0.055f, tableL}, wood);
+      r.box(W(sx * (bv::kHalfW + 0.018f), cushionY, kTableZ),
+            {0.036f, 0.045f, bv::kHalfL * 2}, feltDark);
+    }
+    for (float sz : {-1.0f, 1.0f}) {
+      r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
+            {tableW, 0.055f, railW}, wood);
+      r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + 0.018f)),
+            {bv::kHalfW * 2, 0.045f, 0.036f}, feltDark);
+    }
+    // Veios da madeira nas molduras laterais
+    for (int i = 0; i < 12; i++) {
+      float z = -tableL * 0.5f + (i + 0.5f) * tableL / 12.0f;
+      float tone = 0.30f + 0.12f * std::fabs(std::sin(i * 2.3f));
+      for (float sx : {-1.0f, 1.0f})
+        r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.029f, kTableZ + z),
+              {railW - 0.01f, 0.004f, tableL / 12.0f - 0.006f},
+              {tone + 0.10f, tone * 0.60f, tone * 0.32f});
+    }
+    // Diamantes nas tabelas
+    for (int i = -3; i <= 3; i++) {
+      if (i == 0) continue;
+      for (float sx : {-1.0f, 1.0f})
+        r.disc(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.032f,
+                 kTableZ + i * bv::kHalfL / 4.0f),
+               0.018f, 0.005f, {0.95f, 0.93f, 0.85f});
+    }
+    for (int i = -1; i <= 1; i++)
+      for (float sz : {-1.0f, 1.0f})
+        r.disc(W(i * bv::kHalfW / 2.0f, cushionY + 0.032f,
+                 kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
+               0.018f, 0.005f, {0.95f, 0.93f, 0.85f});
+    // Linha de saida e marca central
+    r.box(W(0, kTableY + 0.006f, kTableZ - bv::kHalfL * 0.5f),
+          {bv::kHalfW * 2, 0.003f, 0.012f}, {0.92f, 0.94f, 0.95f});
+    r.disc(W(0, kTableY + 0.006f, kTableZ), 0.02f, 0.004f, {0.92f, 0.94f, 0.95f});
+    r.disc(W(0, kTableY + 0.006f, kTableZ + bv::kHalfL * 0.5f), 0.02f, 0.004f,
+           {0.92f, 0.94f, 0.95f});
+    // Cacapas
+    if (game.match.table.hasPockets()) {
+      const float px[6] = {-bv::kHalfW, bv::kHalfW, -bv::kHalfW,
+                           bv::kHalfW, -bv::kHalfW, bv::kHalfW};
+      const float pz[6] = {-bv::kHalfL, -bv::kHalfL, 0, 0, bv::kHalfL, bv::kHalfL};
+      for (int i = 0; i < 6; i++) {
+        float pulse = 1.0f + game.pocketAnim * 0.25f;
+        r.cyl(W(px[i], kTableY + 0.012f, kTableZ + pz[i]),
+              {bv::kPocketR * 2.15f * pulse, 0.03f, bv::kPocketR * 2.15f * pulse},
+              {0.03f, 0.03f, 0.035f});
+        r.ring(W(px[i], kTableY + 0.028f, kTableZ + pz[i]),
+               bv::kPocketR * 2.3f * pulse, {0.72f, 0.55f, 0.25f});
+      }
+    }
+  }
+
+  void drawBalls(Renderer& r) {
+    float flip = game.isGuest() ? 3.14159f : 0.0f;
+    for (size_t i = 0; i < game.match.table.balls.size() && i < 16; i++) {
+      auto& b = game.match.table.balls[i];
+      if (!game.renderActive[i]) continue;
+      Vec3 pos = physToWorld(game.renderX[i], game.renderZ[i], kTableY + bv::kBallR);
+      // Sombra
+      r.disc(physToWorld(game.renderX[i] + 0.012f, game.renderZ[i] + 0.012f,
+                         kTableY + 0.007f),
+             bv::kBallR * 2.15f, 0.003f, {0.02f, 0.10f, 0.05f});
+      bv::RGB c = bv::ballColor(b.number, game.match.table.mode);
+      Color col{c.r, c.g, c.b};
+      if (bv::isStripe(b.number) && game.match.table.mode != bv::kCarom) {
+        r.sphere(pos, bv::kBallR * 2, {0.96f, 0.95f, 0.92f});
+        r.cyl(pos, {bv::kBallR * 2.02f, bv::kBallR * 1.05f, bv::kBallR * 2.02f}, col);
+      } else {
+        r.sphere(pos, bv::kBallR * 2, col);
+      }
+      if (b.number > 0 && game.match.table.mode != bv::kCarom) {
+        r.disc(Vec3{pos.x, pos.y + bv::kBallR * 0.92f, pos.z}, bv::kBallR * 1.05f,
+               0.004f, {0.97f, 0.96f, 0.93f});
+        r.textFlat(std::to_string(b.number),
+                   Vec3{pos.x, pos.y + bv::kBallR * 0.95f, pos.z},
+                   bv::kBallR * 0.85f, {0.08f, 0.08f, 0.10f}, flip);
+      }
+      if (b.id == 0)  // ponto de mira na branca
+        r.disc(Vec3{pos.x, pos.y + bv::kBallR * 0.95f, pos.z}, 0.008f, 0.003f,
+               {0.85f, 0.15f, 0.15f});
+    }
+  }
+
+  void drawAim(Renderer& r) {
+    auto& cue = game.match.table.cue();
+    float dx = game.aimDx, dz = game.aimDz;
+    // Linha guia tracejada
+    for (int i = 1; i <= 14; i++) {
+      float t = i * 0.09f;
+      float x = cue.x + dx * t, z = cue.z + dz * t;
+      if (std::fabs(x) > bv::kHalfW || std::fabs(z) > bv::kHalfL) break;
+      float fade = 1.0f - i / 16.0f;
+      r.disc(physToWorld(x, z, kTableY + 0.010f), 0.016f, 0.004f,
+             {0.95f * fade + 0.2f, 0.85f * fade + 0.15f, 0.30f});
+    }
+    // Taco atras da branca, recua com a forca
+    float pull = 0.05f + game.power * 0.30f;
+    Vec3 tip = physToWorld(cue.x - dx * (bv::kBallR + pull),
+                           cue.z - dz * (bv::kBallR + pull), kTableY + bv::kBallR + 0.015f);
+    Vec3 butt = physToWorld(cue.x - dx * (bv::kBallR + pull + 1.45f),
+                            cue.z - dz * (bv::kBallR + pull + 1.45f),
+                            kTableY + bv::kBallR + 0.16f);
+    bv::RGB mc = bv::kCueMaterials[game.prog.equipped].color;
+    Color cueCol{mc.r, mc.g, mc.b};
+    Vec3 mid = tip + (butt - tip) * 0.45f;
+    r.beam(tip, mid, 0.016f, {0.88f, 0.76f, 0.55f});          // ponta clara
+    r.beam(mid, butt, 0.026f, cueCol);                        // cabo no material
+    r.sphere(tip, 0.020f, {0.25f, 0.45f, 0.85f});             // sola azul
+    // Barra de forca e efeito
+    Vec3 base = physToWorld(cue.x, cue.z, kTableY + 0.16f);
+    r.box(base, {0.34f, 0.028f, 0.012f}, {0.10f, 0.11f, 0.14f});
+    if (game.power > 0.01f) {
+      Color pc{0.25f + game.power * 0.75f, 0.85f - game.power * 0.55f, 0.25f};
+      Vec3 fill = base;
+      fill.x += (game.isGuest() ? 1 : -1) * (0.17f - 0.17f * game.power);
+      r.box(fill, {0.34f * game.power, 0.020f, 0.014f}, pc);
+    }
+    if (std::fabs(game.spin) > 0.05f) {
+      std::string s = game.spin < 0 ? "EFEITO ESQ" : "EFEITO DIR";
+      r.text(s, Vec3{base.x, base.y + 0.055f, base.z}, 0.035f, {0.95f, 0.85f, 0.40f});
+    }
+  }
+
+  void drawFx(Renderer& r) {
+    for (auto& ring : game.rings) {
+      float t = ring.age / 0.4f;
+      float d = 0.06f + t * 0.30f * std::min(1.6f, ring.strength);
+      r.ring(physToWorld(ring.x, ring.z, kTableY + 0.012f), d,
+             {0.98f, 0.88f - t * 0.4f, 0.45f});
+    }
+    for (auto& p : game.particles) {
+      Vec3 pos = physToWorld(p.x, p.z, p.y);
+      r.box(pos, {p.size, p.size, p.size}, p.color, p.life * 7.0f);
+    }
+  }
+
+  template <typename WFn>
+  void drawPanel(Renderer& r, WFn W) {
+    Vec3 center = W(0, 2.02f, kMenuZ);
+    r.box(center, {1.75f, 0.34f, 0.04f}, {0.07f, 0.09f, 0.13f});
+    r.text("BILHAR VR", W(0, 2.13f, kMenuZ + 0.03f), 0.085f, {0.98f, 0.85f, 0.35f});
+    std::string line2;
+    if (game.screen == kPlay) {
+      char buf[160];
+      if (game.match.table.mode == bv::kFree) {
+        snprintf(buf, sizeof(buf), "%s   ENCACAPADAS %d   MOEDAS %d",
+                 bv::modeName(game.match.table.mode), game.match.pocketedCount,
+                 game.prog.coins);
+      } else if (game.match.table.mode == bv::kPool8) {
+        const char* g0 = game.match.group[0] < 0 ? "ABERTA" : game.match.group[0] == 0 ? "LISAS" : "LISTRADAS";
+        const char* g1 = game.match.group[1] < 0 ? "ABERTA" : game.match.group[1] == 0 ? "LISAS" : "LISTRADAS";
+        snprintf(buf, sizeof(buf), "POOL 8   VOCE %s   %s %s   MOEDAS %d", g0,
+                 game.role == kVsAi ? "IA" : "OUTRO", g1, game.prog.coins);
+      } else {
+        snprintf(buf, sizeof(buf), "%s   VOCE %d X %d %s   MOEDAS %d",
+                 bv::modeName(game.match.table.mode),
+                 game.match.score[game.myTurnIndex()],
+                 game.match.score[1 - game.myTurnIndex()],
+                 game.role == kVsAi ? "IA" : "OUTRO", game.prog.coins);
+      }
+      line2 = buf;
+    } else {
+      char buf[128];
+      snprintf(buf, sizeof(buf), "MOEDAS %d   TACO %s", game.prog.coins,
+               bv::kCueMaterials[game.prog.equipped].name);
+      line2 = buf;
+    }
+    r.text(line2, W(0, 2.02f, kMenuZ + 0.03f), 0.045f, {0.92f, 0.94f, 0.96f});
+    r.text(game.message, W(0, 1.93f, kMenuZ + 0.03f), 0.042f, {0.55f, 0.90f, 0.65f});
+    if (game.screen == kPlay && game.role == kHost && !game.guestConnected &&
+        !game.localIp.empty())
+      r.text("SEU IP " + game.localIp, W(0, 1.86f, kMenuZ + 0.03f), 0.035f,
+             {0.75f, 0.80f, 0.88f});
+  }
+
+  template <typename WFn>
+  void drawMenu(Renderer& r, WFn W) {
+    auto items = menuItems();
+    for (size_t i = 0; i < items.size(); i++) {
+      bool hover = hoverButton == (int)i;
+      r.box(W(0, items[i].y, kMenuZ), {kMenuW, kMenuH, 0.035f},
+            hover ? Color{0.16f, 0.45f, 0.28f} : Color{0.10f, 0.14f, 0.20f});
+      r.text(items[i].label, W(0, items[i].y, kMenuZ + 0.03f), 0.058f,
+             hover ? Color{1.0f, 0.95f, 0.70f} : Color{0.92f, 0.94f, 0.96f});
+    }
+    r.text("GATILHO ESCOLHE  B VOLTA  GRIP REINICIA  ANALOGICO ZOOM",
+           W(0, 0.16f, kMenuZ + 0.03f), 0.034f, {0.70f, 0.76f, 0.84f});
+  }
+
+  template <typename WFn>
+  void drawCollection(Renderer& r, WFn W) {
+    r.text("COLECAO DE TACOS", W(0, 1.80f, kMenuZ + 0.03f), 0.07f,
+           {0.98f, 0.85f, 0.35f});
+    for (int i = 0; i < bv::kCueMaterialCount; i++) {
+      float y = 1.62f - i * 0.155f;
+      const auto& m = bv::kCueMaterials[i];
+      bool unlocked = i <= game.prog.unlocked;
+      bool equipped = i == game.prog.equipped;
+      r.box(W(0, y, kMenuZ), {1.85f, 0.14f, 0.035f},
+            equipped ? Color{0.16f, 0.45f, 0.28f} : Color{0.10f, 0.14f, 0.20f});
+      bv::RGB c = m.color;
+      r.beam(W(-0.82f, y, kMenuZ + 0.04f), W(-0.45f, y, kMenuZ + 0.04f), 0.022f,
+             {c.r, c.g, c.b});
+      char buf[160];
+      if (unlocked)
+        snprintf(buf, sizeof(buf), "%s%s  FOR %d PRE %d EFE %d", m.name,
+                 equipped ? " (EQUIPADO)" : "", (int)(m.power * 100),
+                 (int)(m.precision * 100), (int)(m.spin * 100));
+      else
+        snprintf(buf, sizeof(buf), "%s  %d MOEDAS  FOR %d PRE %d EFE %d", m.name,
+                 m.cost, (int)(m.power * 100), (int)(m.precision * 100),
+                 (int)(m.spin * 100));
+      r.text(buf, W(0.18f, y, kMenuZ + 0.03f), 0.042f,
+             unlocked ? Color{0.94f, 0.95f, 0.97f} : Color{0.62f, 0.66f, 0.72f});
+    }
+    r.text("MOEDAS SO JOGANDO. B VOLTA AO MENU", W(0, 0.28f, kMenuZ + 0.03f),
+           0.038f, {0.70f, 0.76f, 0.84f});
+  }
+};
+
+// ---------- OpenXR ----------
+bool xrOk(XrResult r, const char* what) {
+  if (XR_SUCCEEDED(r)) return true;
+  LOGE("OpenXR %s falhou: %d", what, (int)r);
+  return false;
+}
+
+Mat4 projectionFromFov(XrFovf fov, float nearZ, float farZ) {
+  float tanL = std::tan(fov.angleLeft), tanR = std::tan(fov.angleRight);
+  float tanU = std::tan(fov.angleUp), tanD = std::tan(fov.angleDown);
+  Mat4 m{};
+  m.m[0] = 2.0f / (tanR - tanL);
+  m.m[5] = 2.0f / (tanU - tanD);
+  m.m[8] = (tanR + tanL) / (tanR - tanL);
+  m.m[9] = (tanU + tanD) / (tanU - tanD);
+  m.m[10] = -(farZ + nearZ) / (farZ - nearZ);
+  m.m[11] = -1.0f;
+  m.m[14] = -2.0f * farZ * nearZ / (farZ - nearZ);
+  return m;
+}
+
+Mat4 viewFromPose(const XrPosef& pose) {
+  float x = pose.orientation.x, y = pose.orientation.y, z = pose.orientation.z,
+        w = pose.orientation.w;
+  // Colunas da rotacao (eixos da camera no mundo)
+  Vec3 cx{1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)};
+  Vec3 cy{2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)};
+  Vec3 cz{2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)};
+  Vec3 t{pose.position.x, pose.position.y, pose.position.z};
+  Mat4 m = matIdentity();
+  m.m[0] = cx.x; m.m[1] = cy.x; m.m[2] = cz.x;
+  m.m[4] = cx.y; m.m[5] = cy.y; m.m[6] = cz.y;
+  m.m[8] = cx.z; m.m[9] = cy.z; m.m[10] = cz.z;
+  m.m[12] = -dot(cx, t); m.m[13] = -dot(cy, t); m.m[14] = -dot(cz, t);
+  return m;
+}
+
+Vec3 quatRotate(const XrQuaternionf& q, Vec3 v) {
+  Vec3 u{q.x, q.y, q.z};
+  Vec3 t = cross(u, v) * 2.0f;
+  return v + t * q.w + cross(u, t);
+}
+
+struct Swapchain {
+  XrSwapchain handle = XR_NULL_HANDLE;
+  int32_t width = 0, height = 0;
+  std::vector<XrSwapchainImageOpenGLESKHR> images;
+  GLuint depthRb = 0;
+};
+
+struct XrApp {
+  App app;
+  XrInstance instance = XR_NULL_HANDLE;
+  XrSystemId system = XR_NULL_SYSTEM_ID;
+  XrSession session = XR_NULL_HANDLE;
+  XrSpace refSpace = XR_NULL_HANDLE;
+  XrActionSet actionSet = XR_NULL_HANDLE;
+  XrAction aimAction = XR_NULL_HANDLE, triggerAction = XR_NULL_HANDLE,
+           squeezeAction = XR_NULL_HANDLE, primaryAction = XR_NULL_HANDLE,
+           secondaryAction = XR_NULL_HANDLE, hapticAction = XR_NULL_HANDLE,
+           thumbAction = XR_NULL_HANDLE, thumbClickAction = XR_NULL_HANDLE;
+  XrPath handPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+  XrSpace handSpaces[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+  Swapchain swapchains[2];
+  XrViewConfigurationView viewConfigs[2]{};
+  EGLDisplay display = EGL_NO_DISPLAY;
+  EGLContext context = EGL_NO_CONTEXT;
+  EGLConfig config = nullptr;
+  EGLSurface pbuffer = EGL_NO_SURFACE;
+  GLuint framebuffer = 0;
+  bool sessionRunning = false;
+  bool focused = false;
+  bool quit = false;
+  XrTime lastTime = 0;
+  bool prevTrigger[2] = {false, false};
+  bool prevGrip[2] = {false, false};
+  bool prevPrimary[2] = {false, false};
+  bool prevSecondary[2] = {false, false};
+  bool prevThumb[2] = {false, false};
+  // Passthrough (realidade mista)
+  XrPassthroughFB passthrough = XR_NULL_HANDLE;
+  XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
+  PFN_xrCreatePassthroughFB createPassthrough = nullptr;
+  PFN_xrDestroyPassthroughFB destroyPassthrough = nullptr;
+  PFN_xrCreatePassthroughLayerFB createPassthroughLayer = nullptr;
+  PFN_xrDestroyPassthroughLayerFB destroyPassthroughLayer = nullptr;
+
+  bool initEgl() {
+    display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) return false;
+    const EGLint configAttribs[] = {
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24, EGL_NONE};
+    EGLint num = 0;
+    if (!eglChooseConfig(display, configAttribs, &config, 1, &num) || num == 0) return false;
+    const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctxAttribs);
+    if (context == EGL_NO_CONTEXT) return false;
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+      const EGLint pbAttribs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+      pbuffer = eglCreatePbufferSurface(display, config, pbAttribs);
+      if (pbuffer == EGL_NO_SURFACE ||
+          !eglMakeCurrent(display, pbuffer, pbuffer, context))
+        return false;
+    }
+    LOGI("EGL ok: %s", glGetString(GL_VERSION));
+    return true;
+  }
+
+  bool init(android_app* androidApp) {
+    // Loader Android precisa da VM e do contexto da activity.
+    PFN_xrInitializeLoaderKHR initLoader = nullptr;
+    xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR",
+                          (PFN_xrVoidFunction*)&initLoader);
+    if (initLoader) {
+      XrLoaderInitInfoAndroidKHR info{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR, nullptr,
+                                      androidApp->activity->vm,
+                                      androidApp->activity->clazz};
+      xrOk(initLoader((const XrLoaderInitInfoBaseHeaderKHR*)&info), "xrInitializeLoaderKHR");
+    }
+    uint32_t extCount = 0;
+    xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr);
+    std::vector<XrExtensionProperties> exts(extCount, {XR_TYPE_EXTENSION_PROPERTIES});
+    xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
+    bool hasGles = false, hasLocalFloor = false, hasPassthrough = false;
+    for (auto& e : exts) {
+      if (std::strcmp(e.extensionName, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME) == 0) hasGles = true;
+      if (std::strcmp(e.extensionName, XR_EXT_LOCAL_FLOOR_EXTENSION_NAME) == 0) hasLocalFloor = true;
+      if (std::strcmp(e.extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME) == 0) hasPassthrough = true;
+    }
+    if (!hasGles) { LOGE("XR_KHR_opengl_es_enable ausente"); return false; }
+    std::vector<const char*> enabled = {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
+    if (hasLocalFloor) enabled.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
+    if (hasPassthrough) enabled.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+
+    XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
+    std::strncpy(ici.applicationInfo.applicationName, "Bilhar VR",
+                 XR_MAX_APPLICATION_NAME_SIZE - 1);
+    ici.applicationInfo.applicationVersion = 1;
+    std::strncpy(ici.applicationInfo.engineName, "OpenXR nativo",
+                 XR_MAX_ENGINE_NAME_SIZE - 1);
+    ici.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+    ici.enabledExtensionCount = (uint32_t)enabled.size();
+    ici.enabledExtensionNames = enabled.data();
+    if (!xrOk(xrCreateInstance(&ici, &instance), "xrCreateInstance")) return false;
+
+    XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
+    sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    if (!xrOk(xrGetSystem(instance, &sgi, &system), "xrGetSystem")) return false;
+
+    PFN_xrGetOpenGLESGraphicsRequirementsKHR getReq = nullptr;
+    xrGetInstanceProcAddr(instance, "xrGetOpenGLESGraphicsRequirementsKHR",
+                          (PFN_xrVoidFunction*)&getReq);
+    if (getReq) {
+      XrGraphicsRequirementsOpenGLESKHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
+      xrOk(getReq(instance, system, &req), "xrGetOpenGLESGraphicsRequirementsKHR");
+    }
+    if (!initEgl()) { LOGE("EGL falhou"); return false; }
+    if (!app.renderer.init()) { LOGE("Renderer falhou"); return false; }
+
+    XrGraphicsBindingOpenGLESAndroidKHR binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR,
+                                                nullptr, display, config, context};
+    XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
+    sci.next = &binding;
+    sci.systemId = system;
+    if (!xrOk(xrCreateSession(instance, &sci, &session), "xrCreateSession")) return false;
+
+    // Espaco de referencia: chao local (preferido), senao LOCAL com ajuste de altura.
+    uint32_t spaceCount = 0;
+    xrEnumerateReferenceSpaces(session, 0, &spaceCount, nullptr);
+    std::vector<XrReferenceSpaceType> spaces(spaceCount);
+    xrEnumerateReferenceSpaces(session, spaceCount, &spaceCount, spaces.data());
+    auto hasSpace = [&](XrReferenceSpaceType t) {
+      for (auto s : spaces) if (s == t) return true;
+      return false;
+    };
+    XrReferenceSpaceType chosen = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    app.yOffset = -1.55f;
+    if (hasSpace(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR)) {
+      chosen = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR;
+      app.yOffset = 0;
+    } else if (hasSpace(XR_REFERENCE_SPACE_TYPE_STAGE)) {
+      chosen = XR_REFERENCE_SPACE_TYPE_STAGE;
+      app.yOffset = 0;
+    }
+    XrReferenceSpaceCreateInfo rsci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    rsci.referenceSpaceType = chosen;
+    rsci.poseInReferenceSpace.orientation.w = 1.0f;
+    if (!xrOk(xrCreateReferenceSpace(session, &rsci, &refSpace), "xrCreateReferenceSpace"))
+      return false;
+    LOGI("Reference space %d, yOffset %.2f", (int)chosen, app.yOffset);
+
+    if (!createActions()) return false;
+    if (!createSwapchains()) return false;
+    if (hasPassthrough) initPassthrough();
+    glGenFramebuffers(1, &framebuffer);
+    app.game.localIp = localIpAddress();
+    return true;
+  }
+
+  void initPassthrough() {
+    XrSystemPassthroughPropertiesFB props{XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB};
+    XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+    sysProps.next = &props;
+    if (!XR_SUCCEEDED(xrGetSystemProperties(instance, system, &sysProps)) ||
+        !props.supportsPassthrough) {
+      LOGI("Passthrough nao suportado neste headset");
+      return;
+    }
+    xrGetInstanceProcAddr(instance, "xrCreatePassthroughFB",
+                          (PFN_xrVoidFunction*)&createPassthrough);
+    xrGetInstanceProcAddr(instance, "xrDestroyPassthroughFB",
+                          (PFN_xrVoidFunction*)&destroyPassthrough);
+    xrGetInstanceProcAddr(instance, "xrCreatePassthroughLayerFB",
+                          (PFN_xrVoidFunction*)&createPassthroughLayer);
+    xrGetInstanceProcAddr(instance, "xrDestroyPassthroughLayerFB",
+                          (PFN_xrVoidFunction*)&destroyPassthroughLayer);
+    if (!createPassthrough || !createPassthroughLayer) return;
+    XrPassthroughCreateInfoFB ci{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+    ci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+    if (!xrOk(createPassthrough(session, &ci, &passthrough), "xrCreatePassthroughFB")) return;
+    XrPassthroughLayerCreateInfoFB li{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+    li.passthrough = passthrough;
+    li.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+    if (!xrOk(createPassthroughLayer(session, &li, &passthroughLayer),
+              "xrCreatePassthroughLayerFB"))
+      return;
+    app.passthroughAvailable = true;
+    LOGI("Passthrough disponivel (realidade mista)");
+  }
+
+  bool createActions() {
+    XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::strncpy(asci.actionSetName, "gameplay", XR_MAX_ACTION_SET_NAME_SIZE - 1);
+    std::strncpy(asci.localizedActionSetName, "Gameplay",
+                 XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
+    if (!xrOk(xrCreateActionSet(instance, &asci, &actionSet), "xrCreateActionSet")) return false;
+    xrStringToPath(instance, "/user/hand/left", &handPaths[0]);
+    xrStringToPath(instance, "/user/hand/right", &handPaths[1]);
+    auto makeAction = [&](const char* name, XrActionType type, XrAction& out) {
+      XrActionCreateInfo aci{XR_TYPE_ACTION_CREATE_INFO};
+      std::strncpy(aci.actionName, name, XR_MAX_ACTION_NAME_SIZE - 1);
+      std::strncpy(aci.localizedActionName, name, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+      aci.actionType = type;
+      aci.countSubactionPaths = 2;
+      aci.subactionPaths = handPaths;
+      return xrOk(xrCreateAction(actionSet, &aci, &out), "xrCreateAction");
+    };
+    if (!makeAction("aim", XR_ACTION_TYPE_POSE_INPUT, aimAction)) return false;
+    if (!makeAction("trigger", XR_ACTION_TYPE_FLOAT_INPUT, triggerAction)) return false;
+    if (!makeAction("squeeze", XR_ACTION_TYPE_FLOAT_INPUT, squeezeAction)) return false;
+    if (!makeAction("primary", XR_ACTION_TYPE_BOOLEAN_INPUT, primaryAction)) return false;
+    if (!makeAction("secondary", XR_ACTION_TYPE_BOOLEAN_INPUT, secondaryAction)) return false;
+    if (!makeAction("haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, hapticAction)) return false;
+    if (!makeAction("thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, thumbAction)) return false;
+    if (!makeAction("thumbclick", XR_ACTION_TYPE_BOOLEAN_INPUT, thumbClickAction)) return false;
+
+    XrPath profile;
+    xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &profile);
+    std::vector<XrActionSuggestedBinding> bindings;
+    auto bind = [&](XrAction action, const char* path) {
+      XrPath p;
+      xrStringToPath(instance, path, &p);
+      bindings.push_back({action, p});
+    };
+    bind(aimAction, "/user/hand/left/input/aim/pose");
+    bind(aimAction, "/user/hand/right/input/aim/pose");
+    bind(triggerAction, "/user/hand/left/input/trigger/value");
+    bind(triggerAction, "/user/hand/right/input/trigger/value");
+    bind(squeezeAction, "/user/hand/left/input/squeeze/value");
+    bind(squeezeAction, "/user/hand/right/input/squeeze/value");
+    bind(primaryAction, "/user/hand/left/input/x/click");
+    bind(primaryAction, "/user/hand/right/input/a/click");
+    bind(secondaryAction, "/user/hand/left/input/y/click");
+    bind(secondaryAction, "/user/hand/right/input/b/click");
+    bind(hapticAction, "/user/hand/left/output/haptic");
+    bind(hapticAction, "/user/hand/right/output/haptic");
+    bind(thumbAction, "/user/hand/left/input/thumbstick");
+    bind(thumbAction, "/user/hand/right/input/thumbstick");
+    bind(thumbClickAction, "/user/hand/left/input/thumbstick/click");
+    bind(thumbClickAction, "/user/hand/right/input/thumbstick/click");
+    XrInteractionProfileSuggestedBinding sugg{
+        XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, nullptr, profile,
+        (uint32_t)bindings.size(), bindings.data()};
+    xrOk(xrSuggestInteractionProfileBindings(instance, &sugg), "xrSuggestBindings");
+
+    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    attach.countActionSets = 1;
+    attach.actionSets = &actionSet;
+    if (!xrOk(xrAttachSessionActionSets(session, &attach), "xrAttachSessionActionSets"))
+      return false;
+    for (int h = 0; h < 2; h++) {
+      XrActionSpaceCreateInfo asci2{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+      asci2.action = aimAction;
+      asci2.subactionPath = handPaths[h];
+      asci2.poseInActionSpace.orientation.w = 1.0f;
+      if (!xrOk(xrCreateActionSpace(session, &asci2, &handSpaces[h]), "xrCreateActionSpace"))
+        return false;
+    }
+    return true;
+  }
+
+  bool createSwapchains() {
+    uint32_t viewCount = 0;
+    xrEnumerateViewConfigurationViews(instance, system,
+                                      XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0,
+                                      &viewCount, nullptr);
+    if (viewCount != 2) { LOGE("viewCount=%u", viewCount); return false; }
+    for (auto& vc : viewConfigs) vc.type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
+    xrEnumerateViewConfigurationViews(instance, system,
+                                      XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2,
+                                      &viewCount, viewConfigs);
+    uint32_t fmtCount = 0;
+    xrEnumerateSwapchainFormats(session, 0, &fmtCount, nullptr);
+    std::vector<int64_t> formats(fmtCount);
+    xrEnumerateSwapchainFormats(session, fmtCount, &fmtCount, formats.data());
+    int64_t chosen = formats.empty() ? GL_RGBA8 : formats[0];
+    for (int64_t want : {(int64_t)GL_SRGB8_ALPHA8, (int64_t)GL_RGBA8}) {
+      bool found = false;
+      for (int64_t f : formats) if (f == want) found = true;
+      if (found) { chosen = want; break; }
+    }
+    app.renderer.setGamma(chosen == GL_SRGB8_ALPHA8 ? 0.4545f : 1.0f);
+    LOGI("Swapchain format 0x%llx", (long long)chosen);
+    for (int eye = 0; eye < 2; eye++) {
+      Swapchain& sc = swapchains[eye];
+      sc.width = (int32_t)viewConfigs[eye].recommendedImageRectWidth;
+      sc.height = (int32_t)viewConfigs[eye].recommendedImageRectHeight;
+      XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+      sci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+      sci.format = chosen;
+      sci.sampleCount = 1;
+      sci.width = sc.width;
+      sci.height = sc.height;
+      sci.faceCount = 1;
+      sci.arraySize = 1;
+      sci.mipCount = 1;
+      if (!xrOk(xrCreateSwapchain(session, &sci, &sc.handle), "xrCreateSwapchain"))
+        return false;
+      uint32_t imgCount = 0;
+      xrEnumerateSwapchainImages(sc.handle, 0, &imgCount, nullptr);
+      sc.images.assign(imgCount, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+      xrEnumerateSwapchainImages(
+          sc.handle, imgCount, &imgCount,
+          (XrSwapchainImageBaseHeader*)sc.images.data());
+      glGenRenderbuffers(1, &sc.depthRb);
+      glBindRenderbuffer(GL_RENDERBUFFER, sc.depthRb);
+      glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, sc.width, sc.height);
+      LOGI("Eye %d: %dx%d, %u imagens", eye, sc.width, sc.height, imgCount);
+    }
+    return true;
+  }
+
+  void pollEvents() {
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xrPollEvent(instance, &event) == XR_SUCCESS) {
+      if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+        auto* e = (XrEventDataSessionStateChanged*)&event;
+        LOGI("Session state %d", (int)e->state);
+        switch (e->state) {
+          case XR_SESSION_STATE_READY: {
+            XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
+            begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            if (xrOk(xrBeginSession(session, &begin), "xrBeginSession")) sessionRunning = true;
+            break;
+          }
+          case XR_SESSION_STATE_STOPPING:
+            xrEndSession(session);
+            sessionRunning = false;
+            break;
+          case XR_SESSION_STATE_EXITING:
+          case XR_SESSION_STATE_LOSS_PENDING:
+            quit = true;
+            break;
+          case XR_SESSION_STATE_FOCUSED:
+            focused = true;
+            break;
+          case XR_SESSION_STATE_VISIBLE:
+          case XR_SESSION_STATE_SYNCHRONIZED:
+            focused = false;
+            break;
+          default:
+            break;
+        }
+      }
+      event = {XR_TYPE_EVENT_DATA_BUFFER};
+    }
+  }
+
+  void readHands(XrTime time, HandInput hands[2]) {
+    if (focused) {
+      XrActiveActionSet active{actionSet, XR_NULL_PATH};
+      XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+      sync.countActiveActionSets = 1;
+      sync.activeActionSets = &active;
+      xrSyncActions(session, &sync);
+    }
+    for (int h = 0; h < 2; h++) {
+      HandInput& in = hands[h];
+      XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+      if (XR_SUCCEEDED(xrLocateSpace(handSpaces[h], refSpace, time, &loc)) &&
+          (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+          (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+        in.ray.valid = true;
+        in.ray.origin = {loc.pose.position.x, loc.pose.position.y - app.yOffset,
+                         loc.pose.position.z};
+        in.ray.dir = normalize(quatRotate(loc.pose.orientation, {0, 0, -1}));
+      }
+      auto floatState = [&](XrAction action) {
+        XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+        info.action = action;
+        info.subactionPath = handPaths[h];
+        XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
+        if (XR_SUCCEEDED(xrGetActionStateFloat(session, &info, &state)) && state.isActive)
+          return state.currentState;
+        return 0.0f;
+      };
+      auto boolState = [&](XrAction action) {
+        XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+        info.action = action;
+        info.subactionPath = handPaths[h];
+        XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+        return XR_SUCCEEDED(xrGetActionStateBoolean(session, &info, &state)) &&
+               state.isActive && state.currentState;
+      };
+      in.triggerValue = floatState(triggerAction);
+      bool down = prevTrigger[h] ? in.triggerValue > 0.35f : in.triggerValue > 0.55f;
+      in.triggerPressed = down && !prevTrigger[h];
+      in.triggerReleased = !down && prevTrigger[h];
+      in.triggerDown = down;
+      prevTrigger[h] = down;
+      bool grip = floatState(squeezeAction) > 0.55f;
+      in.gripPressed = grip && !prevGrip[h];
+      prevGrip[h] = grip;
+      bool prim = boolState(primaryAction);
+      in.primaryPressed = prim && !prevPrimary[h];
+      prevPrimary[h] = prim;
+      bool sec = boolState(secondaryAction);
+      in.secondaryPressed = sec && !prevSecondary[h];
+      prevSecondary[h] = sec;
+      {
+        XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+        info.action = thumbAction;
+        info.subactionPath = handPaths[h];
+        XrActionStateVector2f state{XR_TYPE_ACTION_STATE_VECTOR2F};
+        if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &info, &state)) && state.isActive) {
+          in.thumbX = state.currentState.x;
+          in.thumbY = state.currentState.y;
+        }
+      }
+      bool thumb = boolState(thumbClickAction);
+      in.thumbPressed = thumb && !prevThumb[h];
+      prevThumb[h] = thumb;
+    }
+  }
+
+  void renderFrame() {
+    XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
+    XrFrameState frameState{XR_TYPE_FRAME_STATE};
+    if (!xrOk(xrWaitFrame(session, &waitInfo, &frameState), "xrWaitFrame")) return;
+    XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
+    xrBeginFrame(session, &beginInfo);
+
+    float dt = lastTime ? (frameState.predictedDisplayTime - lastTime) / 1e9f : 0.016f;
+    lastTime = frameState.predictedDisplayTime;
+    dt = std::max(0.001f, std::min(0.05f, dt));
+
+    HandInput hands[2];
+    readHands(frameState.predictedDisplayTime, hands);
+    app.handleInput(hands, dt);
+    app.game.update(dt);
+    for (auto& pulse : app.game.pulses) {
+      for (int h = 0; h < 2; h++) {
+        if (pulse.hand >= 0 && pulse.hand != h) continue;
+        XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO};
+        info.action = hapticAction;
+        info.subactionPath = handPaths[h];
+        XrHapticVibration vibration{XR_TYPE_HAPTIC_VIBRATION};
+        vibration.duration = (XrDuration)(pulse.durationSec * 1e9f);
+        vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
+        vibration.amplitude = pulse.amplitude;
+        xrApplyHapticFeedback(session, &info, (const XrHapticBaseHeader*)&vibration);
+      }
+    }
+    app.game.pulses.clear();
+
+    XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjectionView layerViews[2]{};
+    XrCompositionLayerPassthroughFB ptLayer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+    ptLayer.space = refSpace;
+    ptLayer.layerHandle = passthroughLayer;
+    bool usePassthrough = app.mixedReality && app.passthroughAvailable;
+    const XrCompositionLayerBaseHeader* layers[2] = {
+        (const XrCompositionLayerBaseHeader*)&ptLayer,
+        (const XrCompositionLayerBaseHeader*)&layer};
+    bool haveLayer = false;
+
+    if (frameState.shouldRender) {
+      XrViewLocateInfo locateInfo{XR_TYPE_VIEW_LOCATE_INFO};
+      locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+      locateInfo.displayTime = frameState.predictedDisplayTime;
+      locateInfo.space = refSpace;
+      XrViewState viewState{XR_TYPE_VIEW_STATE};
+      uint32_t viewCount = 0;
+      XrView views[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+      if (XR_SUCCEEDED(xrLocateViews(session, &locateInfo, &viewState, 2, &viewCount,
+                                     views)) &&
+          viewCount == 2) {
+        haveLayer = true;
+        layer.space = refSpace;
+        layer.viewCount = 2;
+        layer.views = layerViews;
+        for (int eye = 0; eye < 2; eye++) {
+          Swapchain& sc = swapchains[eye];
+          uint32_t imgIndex = 0;
+          XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+          xrAcquireSwapchainImage(sc.handle, &acq, &imgIndex);
+          XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+          wait.timeout = XR_INFINITE_DURATION;
+          xrWaitSwapchainImage(sc.handle, &wait);
+
+          glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+          glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                 sc.images[imgIndex].image, 0);
+          glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
+                                    sc.depthRb);
+          glViewport(0, 0, sc.width, sc.height);
+          if (usePassthrough) glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+          else glClearColor(0.05f, 0.06f, 0.09f, 1.0f);
+          glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+          Mat4 proj = projectionFromFov(views[eye].fov, 0.05f, 50.0f);
+          Mat4 view = viewFromPose(views[eye].pose);
+          // Zoom: escala a cena em torno do centro da mesa.
+          Vec3 center{0, app.yOffset + kTableY, kTableZ};
+          Mat4 toC = matIdentity(), fromC = matIdentity(), scaleM = matIdentity();
+          toC.m[12] = center.x; toC.m[13] = center.y; toC.m[14] = center.z;
+          fromC.m[12] = -center.x; fromC.m[13] = -center.y; fromC.m[14] = -center.z;
+          scaleM.m[0] = scaleM.m[5] = scaleM.m[10] = app.zoom;
+          Mat4 zoomM = matMul(matMul(toC, scaleM), fromC);
+          app.renderer.beginFrame(matMul(matMul(proj, view), zoomM));
+          app.drawScene(hands);
+
+          glBindFramebuffer(GL_FRAMEBUFFER, 0);
+          XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+          xrReleaseSwapchainImage(sc.handle, &rel);
+
+          layerViews[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+          layerViews[eye].pose = views[eye].pose;
+          layerViews[eye].fov = views[eye].fov;
+          layerViews[eye].subImage.swapchain = sc.handle;
+          layerViews[eye].subImage.imageRect.offset = {0, 0};
+          layerViews[eye].subImage.imageRect.extent = {sc.width, sc.height};
+        }
+      }
+    }
+    XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
+    endInfo.displayTime = frameState.predictedDisplayTime;
+    endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    endInfo.layerCount = haveLayer ? (usePassthrough ? 2 : 1) : 0;
+    endInfo.layers = haveLayer ? (usePassthrough ? layers : &layers[1]) : nullptr;
+    xrEndFrame(session, &endInfo);
+  }
+
+  void shutdown() {
+    app.game.udp.close();
+    if (passthroughLayer != XR_NULL_HANDLE && destroyPassthroughLayer)
+      destroyPassthroughLayer(passthroughLayer);
+    if (passthrough != XR_NULL_HANDLE && destroyPassthrough)
+      destroyPassthrough(passthrough);
+    if (session != XR_NULL_HANDLE) xrDestroySession(session);
+    if (instance != XR_NULL_HANDLE) xrDestroyInstance(instance);
+  }
+};
+
+bool gDestroy = false;
+void onAppCmd(android_app* app, int32_t cmd) {
+  if (cmd == APP_CMD_DESTROY) gDestroy = true;
+  (void)app;
+}
+
+}  // namespace
+
+void android_main(android_app* androidApp) {
+  androidApp->onAppCmd = onAppCmd;
+  ANativeActivity_setWindowFlags(androidApp->activity, AWINDOW_FLAG_KEEP_SCREEN_ON, 0);
+  XrApp xr;
+  if (androidApp->activity->internalDataPath) {
+    xr.app.game.savePath =
+        std::string(androidApp->activity->internalDataPath) + "/bilhar-progressao.txt";
+    xr.app.game.loadProg();
+  }
+  if (!xr.init(androidApp)) {
+    LOGE("Falha ao inicializar OpenXR");
+    return;
+  }
+  LOGI("Bilhar VR iniciado");
+  while (!gDestroy && !xr.quit) {
+    int events = 0;
+    android_poll_source* source = nullptr;
+    int timeout = xr.sessionRunning ? 0 : 100;
+    while (ALooper_pollAll(timeout, nullptr, &events, (void**)&source) >= 0) {
+      if (source) source->process(androidApp, source);
+      if (gDestroy) break;
+      timeout = 0;
+    }
+    xr.pollEvents();
+    if (xr.sessionRunning) xr.renderFrame();
+  }
+  xr.shutdown();
+}
