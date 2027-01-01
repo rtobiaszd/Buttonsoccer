@@ -873,8 +873,30 @@ struct App {
     r.beginFrame(baseViewProj);  // sala fixa
     auto W = [&](float x, float y, float z) { return Vec3{x, y + yOffset, z}; };
     if (!mixedReality) {
-      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.12f, 0.11f, 0.13f});
-      r.box(W(0, 1.6f, -3.8f), {8, 3.2f, 0.1f}, {0.09f, 0.10f, 0.13f});
+      // Sala de bilhar: piso de madeira em tabuas, parede com paineis e
+      // luminaria de tres cupulas sobre a mesa (visual original, por codigo).
+      for (int i = 0; i < 12; i++) {
+        float tone = 0.85f + 0.3f * std::fabs(std::sin(i * 1.7f));
+        r.box(W(-3.3f + i * 0.6f, -0.05f, -1.2f), {0.58f, 0.1f, 8},
+              {0.30f * tone, 0.19f * tone, 0.11f * tone});
+      }
+      r.box(W(0, 1.6f, -3.8f), {8, 3.2f, 0.1f}, {0.10f, 0.16f, 0.13f});
+      for (int i = 0; i < 5; i++)  // paineis com moldura dourada
+        r.box(W(-2.8f + i * 1.4f, 1.75f, -3.73f), {1.15f, 1.55f, 0.04f},
+              i % 2 ? Color{0.13f, 0.22f, 0.17f} : Color{0.16f, 0.13f, 0.10f});
+      for (int i = 0; i < 5; i++)
+        r.box(W(-2.8f + i * 1.4f, 2.55f, -3.70f), {1.15f, 0.035f, 0.03f},
+              {0.72f, 0.55f, 0.25f});
+      // Luminaria: barra, tres cupulas verdes com interior quente e cabos.
+      r.beam(W(0, 3.05f, kTableZ - 0.85f), W(0, 3.05f, kTableZ + 0.85f),
+             0.035f, {0.18f, 0.14f, 0.08f});
+      for (float lz : {-0.85f, 0.0f, 0.85f}) {
+        r.cyl(W(0, 2.72f, kTableZ + lz), {0.018f, 0.66f, 0.018f},
+              {0.12f, 0.10f, 0.08f});
+        r.disc(W(0, 2.38f, kTableZ + lz), 0.52f, 0.16f, {0.05f, 0.32f, 0.20f});
+        r.disc(W(0, 2.31f, kTableZ + lz), 0.44f, 0.05f, {0.98f, 0.82f, 0.45f});
+        r.sphere(W(0, 2.27f, kTableZ + lz), 0.11f, {1.0f, 0.92f, 0.68f});
+      }
     }
     r.beginFrame(matMul(baseViewProj, tableMatrix()));  // mesa gira/zoom
     drawTable(r, W);
@@ -921,18 +943,72 @@ struct App {
         felt = {0.05f, 0.32f, 0.55f};
     }
     Color feltDark = {felt.r * 0.82f, felt.g * 0.82f, felt.b * 0.82f};
-    // Corpo e pernas
+    // Sombra suave da mesa no piso (camadas concentricas, sem alpha).
+    for (int i = 0; i < 3; i++) {
+      float grow = 0.16f - i * 0.05f;
+      float tone = 0.55f + i * 0.16f;
+      r.box(W(0.05f, 0.004f + i * 0.002f, kTableZ + 0.05f),
+            {tableW + grow, 0.004f, tableL + grow},
+            {0.16f * tone, 0.10f * tone, 0.06f * tone});
+    }
+    // Corpo com avental, filete dourado e blocos de canto.
     r.box(W(0, kTableY - 0.09f, kTableZ), {tableW, 0.14f, tableL}, woodDark);
+    r.box(W(0, kTableY - 0.045f, kTableZ), {tableW + 0.03f, 0.025f, tableL + 0.03f},
+          wood);
+    r.box(W(0, kTableY - 0.155f, kTableZ), {tableW + 0.015f, 0.018f, tableL + 0.015f},
+          {0.72f, 0.55f, 0.25f});
+    // Pernas torneadas: pilha de cilindros de raios alternados + pe e travessas.
     for (float sx : {-tableW * 0.42f, tableW * 0.42f})
-      for (float sz : {-tableL * 0.42f, tableL * 0.42f})
-        r.box(W(sx, (kTableY - 0.16f) * 0.5f, kTableZ + sz),
-              {0.13f, kTableY - 0.16f, 0.13f}, woodDark);
+      for (float sz : {-tableL * 0.42f, tableL * 0.42f}) {
+        float lx = sx, lz = kTableZ + sz;
+        r.box(W(lx, kTableY - 0.20f, lz), {0.19f, 0.10f, 0.19f}, woodDark);
+        const float kTurn[6][2] = {{0.085f,0.10f},{0.060f,0.09f},{0.078f,0.10f},
+                                   {0.055f,0.10f},{0.072f,0.09f},{0.088f,0.08f}};
+        float ly = kTableY - 0.25f;
+        for (auto& seg : kTurn) {
+          ly -= seg[1] * 0.5f;
+          r.cyl(W(lx, ly, lz), {seg[0] * 2, seg[1], seg[0] * 2},
+                ly > kTableY - 0.45f ? wood : woodDark);
+          ly -= seg[1] * 0.5f;
+        }
+        r.cyl(W(lx, 0.035f, lz), {0.21f, 0.07f, 0.21f}, woodDark);
+        r.ring(W(lx, 0.075f, lz), 0.20f, {0.72f, 0.55f, 0.25f});
+      }
+    for (float sx : {-tableW * 0.42f, tableW * 0.42f})  // travessas laterais
+      r.box(W(sx, 0.16f, kTableZ), {0.07f, 0.09f, tableL * 0.84f}, woodDark);
+    for (float sz : {-tableL * 0.42f, tableL * 0.42f})
+      r.box(W(0, 0.16f, kTableZ + sz), {tableW * 0.84f, 0.09f, 0.07f}, woodDark);
     // Feltro com faixas
     for (int i = 0; i < 8; i++) {
       float z0 = -bv::kHalfL + i * (bv::kHalfL * 2 / 8.0f);
       r.box(W(0, kTableY - 0.005f, kTableZ + z0 + bv::kHalfL / 8.0f),
             {bv::kHalfW * 2, 0.02f, bv::kHalfL * 2 / 8.0f + 0.002f},
             i % 2 ? felt : feltDark);
+    }
+    // Textura procedural do feltro: fiapos deterministas + poco de luz
+    // quente da luminaria no centro (tons do feltro equipado).
+    {
+      Color feltLight{std::min(1.0f, felt.r * 1.35f + 0.05f),
+                      std::min(1.0f, felt.g * 1.28f + 0.05f),
+                      std::min(1.0f, felt.b * 1.15f + 0.02f)};
+      r.box(W(0, kTableY + 0.0035f, kTableZ),
+            {bv::kHalfW * 1.45f, 0.003f, bv::kHalfL * 1.55f}, feltLight);
+      r.box(W(0, kTableY + 0.0045f, kTableZ),
+            {bv::kHalfW * 1.05f, 0.003f, bv::kHalfL * 1.15f},
+            {std::min(1.0f, feltLight.r * 1.12f),
+             std::min(1.0f, feltLight.g * 1.10f), feltLight.b});
+      for (int i = 0; i < 90; i++) {
+        float fx = std::sin(i * 127.1f) * 43758.5453f;
+        fx = fx - std::floor(fx);
+        float fz = std::sin(i * 311.7f) * 12543.123f;
+        fz = fz - std::floor(fz);
+        float tone = (i % 2 ? 1.10f : 0.88f);
+        r.box(W(-bv::kHalfW + fx * bv::kHalfW * 2, kTableY + 0.0055f,
+                kTableZ - bv::kHalfL + fz * bv::kHalfL * 2),
+              {0.035f, 0.002f, 0.006f},
+              {felt.r * tone, felt.g * tone, felt.b * tone},
+              fx * 3.14f);
+      }
     }
     // Tabelas (almofadas) e moldura de madeira
     float cushionY = kTableY + 0.022f;
@@ -948,6 +1024,26 @@ struct App {
       r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + 0.018f)),
             {bv::kHalfW * 2, 0.045f, 0.036f}, feltDark);
     }
+    // Nariz da almofada mais claro e bisel brilhante da moldura.
+    {
+      Color nose{std::min(1.0f, felt.r * 1.25f), std::min(1.0f, felt.g * 1.22f),
+                 std::min(1.0f, felt.b * 1.15f)};
+      Color bevel{std::min(1.0f, wood.r * 1.45f + 0.06f),
+                  std::min(1.0f, wood.g * 1.40f + 0.04f),
+                  std::min(1.0f, wood.b * 1.30f + 0.02f)};
+      for (float sx : {-1.0f, 1.0f}) {
+        r.box(W(sx * (bv::kHalfW + 0.008f), cushionY + 0.018f, kTableZ),
+              {0.016f, 0.014f, bv::kHalfL * 2}, nose);
+        r.box(W(sx * (bv::kHalfW + railW - 0.008f), cushionY + 0.030f, kTableZ),
+              {0.016f, 0.008f, tableL}, bevel);
+      }
+      for (float sz : {-1.0f, 1.0f}) {
+        r.box(W(0, cushionY + 0.018f, kTableZ + sz * (bv::kHalfL + 0.008f)),
+              {bv::kHalfW * 2, 0.014f, 0.016f}, nose);
+        r.box(W(0, cushionY + 0.030f, kTableZ + sz * (bv::kHalfL + railW - 0.008f)),
+              {tableW, 0.008f, 0.016f}, bevel);
+      }
+    }
     // Veios/faixas nas molduras laterais, no tom da moldura equipada.
     for (int i = 0; i < 12; i++) {
       float z = -tableL * 0.5f + (i + 0.5f) * tableL / 12.0f;
@@ -955,6 +1051,14 @@ struct App {
       for (float sx : {-1.0f, 1.0f})
         r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.029f, kTableZ + z),
               {railW - 0.01f, 0.004f, tableL / 12.0f - 0.006f},
+              {wood.r * tone, wood.g * tone, wood.b * tone});
+    }
+    for (int i = 0; i < 8; i++) {  // veios nas molduras das pontas
+      float x = -tableW * 0.5f + (i + 0.5f) * tableW / 8.0f;
+      float tone = 0.85f + 0.30f * std::fabs(std::cos(i * 2.9f));
+      for (float sz : {-1.0f, 1.0f})
+        r.box(W(x, cushionY + 0.029f, kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
+              {tableW / 8.0f - 0.006f, 0.004f, railW - 0.01f},
               {wood.r * tone, wood.g * tone, wood.b * tone});
     }
     // Bloco de giz equipado sobre a moldura (cor muda com o item).
@@ -969,16 +1073,24 @@ struct App {
     // Diamantes nas tabelas
     for (int i = -3; i <= 3; i++) {
       if (i == 0) continue;
-      for (float sx : {-1.0f, 1.0f})
-        r.disc(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.032f,
+      for (float sx : {-1.0f, 1.0f}) {
+        r.disc(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.031f,
                  kTableZ + i * bv::kHalfL / 4.0f),
-               0.018f, 0.005f, {0.95f, 0.93f, 0.85f});
+               0.026f, 0.004f, {0.72f, 0.55f, 0.25f});
+        r.disc(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.033f,
+                 kTableZ + i * bv::kHalfL / 4.0f),
+               0.018f, 0.005f, {0.97f, 0.95f, 0.88f});
+      }
     }
     for (int i = -1; i <= 1; i++)
-      for (float sz : {-1.0f, 1.0f})
-        r.disc(W(i * bv::kHalfW / 2.0f, cushionY + 0.032f,
+      for (float sz : {-1.0f, 1.0f}) {
+        r.disc(W(i * bv::kHalfW / 2.0f, cushionY + 0.031f,
                  kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
-               0.018f, 0.005f, {0.95f, 0.93f, 0.85f});
+               0.026f, 0.004f, {0.72f, 0.55f, 0.25f});
+        r.disc(W(i * bv::kHalfW / 2.0f, cushionY + 0.033f,
+                 kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
+               0.018f, 0.005f, {0.97f, 0.95f, 0.88f});
+      }
     // Linha de saida e marca central
     r.box(W(0, kTableY + 0.006f, kTableZ - bv::kHalfL * 0.5f),
           {bv::kHalfW * 2, 0.003f, 0.012f}, {0.92f, 0.94f, 0.95f});
@@ -995,8 +1107,25 @@ struct App {
         r.cyl(W(px[i], kTableY + 0.012f, kTableZ + pz[i]),
               {bv::kPocketR * 2.15f * pulse, 0.03f, bv::kPocketR * 2.15f * pulse},
               {0.03f, 0.03f, 0.035f});
+        // Aro de latao, garganta escura e rede trancada sob a cacapa.
         r.ring(W(px[i], kTableY + 0.028f, kTableZ + pz[i]),
-               bv::kPocketR * 2.3f * pulse, {0.72f, 0.55f, 0.25f});
+               bv::kPocketR * 2.35f * pulse, {0.85f, 0.65f, 0.28f});
+        r.ring(W(px[i], kTableY + 0.020f, kTableZ + pz[i]),
+               bv::kPocketR * 2.05f * pulse, {0.55f, 0.40f, 0.16f});
+        for (int lvl = 0; lvl < 4; lvl++) {
+          float ny = kTableY - 0.03f - lvl * 0.045f;
+          float nd = bv::kPocketR * (1.9f - lvl * 0.28f);
+          r.ring(W(px[i], ny, kTableZ + pz[i]), nd, {0.80f, 0.76f, 0.66f});
+        }
+        for (int strand = 0; strand < 8; strand++) {
+          float a = strand * 0.785398f;
+          float ca = std::cos(a), sa = std::sin(a);
+          r.beam(W(px[i] + ca * bv::kPocketR * 0.92f, kTableY - 0.02f,
+                   kTableZ + pz[i] + sa * bv::kPocketR * 0.92f),
+                 W(px[i] + ca * bv::kPocketR * 0.38f, kTableY - 0.19f,
+                   kTableZ + pz[i] + sa * bv::kPocketR * 0.38f),
+                 0.004f, {0.72f, 0.68f, 0.58f});
+        }
       }
     }
   }

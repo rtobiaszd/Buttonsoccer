@@ -86,6 +86,7 @@ struct Game {
   int tableTier() const { return wallet.equippedVariant(fb::shop::kTables); }
   int boxTier() const { return wallet.equippedVariant(fb::shop::kBoxes); }
   int effectTier() const { return wallet.equippedVariant(fb::shop::kEffects); }
+  int arenaTier() const { return wallet.equippedVariant(fb::shop::kArenas); }
   // Bonus da palheta (fracoes; total maximo ~+4%, ver shop.hpp)
   void palhetaBonus(int tier, float& powerBonus, float& precisionBonus) const {
     powerBonus = 0; precisionBonus = 0;
@@ -801,7 +802,7 @@ struct HandInput {
 // Layout da tela da loja (painel em kMenuZ, coordenadas de design).
 constexpr float kShopTabY = 1.63f;
 constexpr float kShopRowY0 = 1.43f, kShopRowStep = 0.132f, kShopRowH = 0.118f;
-inline float shopTabX(int c) { return -0.92f + c * 0.46f; }
+inline float shopTabX(int c) { return -1.00f + c * 0.40f; }
 inline float shopRowY(int i) { return kShopRowY0 - i * kShopRowStep; }
 // Cor principal de previa/uso de cada item da loja, por categoria e variante.
 inline Color shopItemColor(int category, int variant) {
@@ -818,6 +819,8 @@ inline Color shopItemColor(int category, int variant) {
       {0.35f,0.38f,0.42f},{0.98f,0.45f,0.35f},{0.80f,0.83f,0.88f},{0.95f,0.75f,0.18f}};
   static const Color kEfeito[4] = {
       {0.95f,0.40f,0.75f},{0.98f,0.80f,0.15f},{0.98f,0.30f,0.25f},{0.20f,0.95f,0.75f}};
+  static const Color kArena[3] = {
+      {0.05f,0.65f,0.25f},{0.35f,0.20f,0.85f},{0.98f,0.45f,0.15f}};
   auto pick = [](const Color* table, int count, int idx) {
     return table[std::max(0, std::min(count - 1, idx))];
   };
@@ -826,6 +829,7 @@ inline Color shopItemColor(int category, int variant) {
     case fb::shop::kPaddles: return pick(kPalheta, 5, variant);
     case fb::shop::kTables: return pick(kMesa, 5, variant);
     case fb::shop::kBoxes: return pick(kCaixa, 4, variant);
+    case fb::shop::kArenas: return pick(kArena, 3, variant);
     default: return pick(kEfeito, 4, variant);
   }
 }
@@ -978,7 +982,7 @@ struct App {
           float y = in.ray.origin.y + in.ray.dir.y * t;
           // Abas de categoria
           for (int c = 0; c < fb::shop::kCategoryCount; c++) {
-            if (std::fabs(x - shopTabX(c)) <= 0.22f && std::fabs(y - kShopTabY) <= 0.065f) {
+            if (std::fabs(x - shopTabX(c)) <= 0.19f && std::fabs(y - kShopTabY) <= 0.065f) {
               hoverTab = c;
               if (in.triggerPressed && c != shopTab) {
                 shopTab = c;
@@ -1171,15 +1175,135 @@ struct App {
     }
   }
 
+  // Arenas tematicas originais (entorno modelado por codigo; sem assets,
+  // sem escudos/marcas). So visual: nao muda regras nem fisica.
+  template <typename WFn>
+  void drawArena(Renderer& r, WFn W, int arena) {
+    auto pseudo = [](int i) {  // deterministico, sem estado
+      float v = std::sin(i * 127.1f) * 43758.5453f;
+      return v - std::floor(v);
+    };
+    if (arena == 1) {  // ESPACIAL: estrelas, planeta, neon
+      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.03f, 0.03f, 0.08f});
+      r.box(W(0, 1.7f, -3.8f), {8, 3.4f, 0.1f}, {0.02f, 0.02f, 0.07f});
+      for (int i = 0; i < 140; i++) {
+        float x = -3.4f + pseudo(i) * 6.8f;
+        float y = 0.25f + pseudo(i + 500) * 2.9f;
+        float s = 0.012f + pseudo(i + 900) * 0.02f;
+        Color c = i % 5 == 0 ? Color{0.55f, 0.90f, 1.0f}
+                  : i % 7 == 0 ? Color{1.0f, 0.85f, 0.55f}
+                               : Color{0.92f, 0.94f, 1.0f};
+        r.sphere(W(x, y, -3.68f), s, c);
+      }
+      // Planeta com anel no canto e lua menor
+      r.sphere(W(-2.35f, 2.35f, -3.55f), 0.72f, {0.30f, 0.45f, 0.85f});
+      r.sphere(W(-2.48f, 2.48f, -3.48f), 0.30f, {0.20f, 0.70f, 0.55f});
+      r.ring(W(-2.35f, 2.32f, -3.50f), 1.15f, {0.75f, 0.80f, 0.95f});
+      r.sphere(W(2.55f, 2.65f, -3.60f), 0.30f, {0.82f, 0.84f, 0.88f});
+      // Moldura neon e pilares de luz
+      r.beam(W(-2.6f, 0.02f, -3.2f), W(-2.6f, 2.6f, -3.2f), 0.035f, {0.15f, 0.90f, 0.98f});
+      r.beam(W(2.6f, 0.02f, -3.2f), W(2.6f, 2.6f, -3.2f), 0.035f, {0.95f, 0.25f, 0.85f});
+      r.beam(W(-2.6f, 2.6f, -3.2f), W(2.6f, 2.6f, -3.2f), 0.03f, {0.45f, 0.35f, 0.98f});
+      for (int i = 0; i < 8; i++) {  // rochas flutuantes
+        float x = -2.9f + pseudo(i + 31) * 5.8f;
+        float y = 0.5f + pseudo(i + 77) * 1.9f;
+        r.box(W(x, y, -3.35f), {0.14f, 0.10f, 0.10f}, {0.28f, 0.26f, 0.34f},
+              pseudo(i + 3) * 3.14f);
+      }
+      // Grade luminosa no piso
+      for (int i = -3; i <= 3; i++)
+        r.box(W(i * 0.85f, 0.006f, -1.6f), {0.025f, 0.006f, 3.4f}, {0.08f, 0.35f, 0.55f});
+    } else if (arena == 2) {  // URBANA: quadra de rua, muro e grafite generico
+      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.23f, 0.23f, 0.25f});  // asfalto
+      for (int i = 0; i < 6; i++)  // faixas e rachaduras do asfalto
+        r.box(W(-2.5f + i, 0.004f, -0.4f - (i % 3) * 0.7f),
+              {0.55f, 0.005f, 0.07f}, i % 2 ? Color{0.85f, 0.80f, 0.35f}
+                                            : Color{0.16f, 0.16f, 0.18f});
+      // Muro de tijolos (fileiras desencontradas)
+      for (int row = 0; row < 9; row++) {
+        float y = 0.18f + row * 0.24f;
+        float off = row % 2 ? 0.31f : 0.0f;
+        for (int i = 0; i < 11; i++) {
+          float tone = 0.85f + pseudo(row * 17 + i) * 0.3f;
+          r.box(W(-3.1f + off + i * 0.62f, y, -3.55f), {0.58f, 0.20f, 0.10f},
+                {0.52f * tone, 0.30f * tone, 0.24f * tone});
+        }
+      }
+      // Grafite generico original: formas e cores, sem arte copiada
+      const Color kGraffiti[5] = {{0.98f,0.35f,0.55f},{0.15f,0.85f,0.85f},
+          {0.98f,0.80f,0.15f},{0.55f,0.35f,0.98f},{0.35f,0.95f,0.45f}};
+      for (int i = 0; i < 5; i++) {
+        float x = -2.2f + i * 1.1f;
+        r.disc(W(x, 1.35f + (i % 2) * 0.35f, -3.47f), 0.62f, 0.03f, kGraffiti[i]);
+        r.disc(W(x, 1.35f + (i % 2) * 0.35f, -3.45f), 0.40f, 0.03f,
+               kGraffiti[(i + 2) % 5]);
+        r.box(W(x + 0.25f, 0.95f + (i % 2) * 0.3f, -3.46f),
+              {0.55f, 0.14f, 0.03f}, kGraffiti[(i + 1) % 5], 0.5f - i * 0.22f);
+      }
+      // Predios ao fundo com janelas acesas
+      for (int b = 0; b < 5; b++) {
+        float bx = -3.0f + b * 1.5f, bh = 1.1f + pseudo(b + 9) * 0.9f;
+        r.box(W(bx, 2.35f + bh * 0.5f, -3.75f), {1.25f, bh, 0.1f},
+              {0.16f, 0.17f, 0.22f});
+        for (int wy = 0; wy < 4; wy++)
+          for (int wx = 0; wx < 3; wx++)
+            if (pseudo(b * 31 + wy * 7 + wx) > 0.45f)
+              r.box(W(bx - 0.38f + wx * 0.38f, 2.55f + wy * 0.34f, -3.68f),
+                    {0.16f, 0.20f, 0.03f}, {0.98f, 0.85f, 0.45f});
+      }
+      // Poste de luz da quadra
+      r.cyl(W(2.75f, 1.35f, -2.9f), {0.07f, 2.7f, 0.07f}, {0.25f, 0.27f, 0.30f});
+      r.beam(W(2.75f, 2.68f, -2.9f), W(2.25f, 2.78f, -2.9f), 0.045f,
+             {0.25f, 0.27f, 0.30f});
+      r.sphere(W(2.18f, 2.74f, -2.9f), 0.16f, {1.0f, 0.92f, 0.65f});
+    } else {  // BRASIL: estadio generico verde/amarelo/azul, sem escudos
+      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.06f, 0.30f, 0.14f});
+      r.box(W(0, 1.9f, -3.85f), {8, 1.6f, 0.1f}, {0.10f, 0.35f, 0.75f});  // ceu
+      r.sphere(W(2.6f, 2.55f, -3.72f), 0.42f, {0.98f, 0.85f, 0.25f});      // sol
+      for (int i = 0; i < 5; i++)  // nuvens
+        r.sphere(W(-2.7f + i * 1.25f, 2.45f + (i % 2) * 0.22f, -3.70f),
+                 0.34f, {0.95f, 0.97f, 1.0f});
+      // Arquibancada em degraus com torcida (pontos coloridos)
+      const Color kTier[4] = {{0.05f,0.55f,0.25f},{0.98f,0.82f,0.12f},
+                              {0.08f,0.32f,0.80f},{0.05f,0.65f,0.32f}};
+      for (int tier = 0; tier < 4; tier++) {
+        float y = 0.42f + tier * 0.34f;
+        float z = -3.05f - tier * 0.17f;
+        r.box(W(0, y - 0.15f, z), {6.4f, 0.32f, 0.22f}, kTier[tier]);
+        for (int i = 0; i < 42; i++) {
+          float x = -3.05f + i * 0.148f;
+          Color c = kTier[(i + tier) % 4];
+          if (i % 6 == 0) c = {0.96f, 0.96f, 0.96f};
+          r.sphere(W(x, y + 0.05f + pseudo(tier * 51 + i) * 0.05f, z + 0.10f),
+                   0.085f, c);
+        }
+      }
+      // Faixas/bandeiras genericas nas cores (sem simbolos nem marcas)
+      for (int i = 0; i < 6; i++) {
+        float x = -2.65f + i * 1.06f;
+        r.cyl(W(x, 2.05f, -3.45f), {0.035f, 0.85f, 0.035f}, {0.85f, 0.87f, 0.90f});
+        r.box(W(x + 0.24f, 2.32f, -3.45f), {0.46f, 0.30f, 0.02f}, kTier[i % 4]);
+        r.disc(W(x + 0.24f, 2.32f, -3.43f), 0.16f, 0.02f,
+               i % 2 ? Color{0.08f, 0.32f, 0.80f} : Color{0.98f, 0.82f, 0.12f});
+      }
+      // Refletores do estadio
+      for (float sx : {-2.95f, 2.95f}) {
+        r.cyl(W(sx, 1.35f, -3.15f), {0.08f, 2.7f, 0.08f}, {0.35f, 0.38f, 0.42f});
+        r.box(W(sx, 2.82f, -3.15f), {0.62f, 0.34f, 0.08f}, {0.16f, 0.18f, 0.22f});
+        for (int lx = 0; lx < 3; lx++)
+          for (int ly = 0; ly < 2; ly++)
+            r.sphere(W(sx - 0.18f + lx * 0.18f, 2.74f + ly * 0.16f, -3.09f),
+                     0.085f, {1.0f, 0.97f, 0.85f});
+      }
+    }
+  }
+
   void drawScene(const HandInput hands[2]) {
     Renderer& r = renderer;
     r.beginFrame(baseViewProj);  // sala fixa
     auto W = [&](float x, float y, float z) { return Vec3{x, y + yOffset, z}; };
-    // Sala simples (some na realidade mista: aparece o ambiente real)
-    if (!mixedReality) {
-      r.box(W(0, -0.05f, -1.2f), {7, 0.1f, 7}, {0.13f, 0.14f, 0.17f});
-      r.box(W(0, 1.6f, -3.6f), {7, 3.2f, 0.1f}, {0.10f, 0.12f, 0.16f});
-    }
+    // Arena equipada (some na realidade mista: aparece o ambiente real)
+    if (!mixedReality) drawArena(r, W, game.arenaTier());
     r.beginFrame(matMul(baseViewProj, tableMatrix()));  // mesa gira/zoom
     // Mesa maior (tabua oficial ampliada p/ VR). O estilo vem da mesa/campo
     // equipado na loja: madeira, grama, alambrado e linhas mudam de verdade.
@@ -1201,7 +1325,16 @@ struct App {
         {{0.72f,0.52f,0.12f},{0.88f,0.68f,0.18f},{0.05f,0.52f,0.28f},{0.04f,0.42f,0.23f},
          {0.62f,0.45f,0.10f},{0.98f,0.85f,0.25f},{0.98f,0.95f,0.82f}},
     };
-    const TableStyle& ts = kTableStyles[std::max(0, std::min(4, game.tableTier()))];
+    TableStyle ts = kTableStyles[std::max(0, std::min(4, game.tableTier()))];
+    // A arena tinge alambrado/linhas (visual; mesa da loja continua valendo).
+    if (game.arenaTier() == 0) { ts.railTop = {0.98f, 0.85f, 0.12f}; }
+    if (game.arenaTier() == 1) {
+      ts.rail = {0.10f, 0.08f, 0.30f}; ts.railTop = {0.20f, 0.95f, 0.98f};
+      ts.line = {0.55f, 0.95f, 1.0f};
+    }
+    if (game.arenaTier() == 2) {
+      ts.rail = {0.30f, 0.28f, 0.30f}; ts.railTop = {0.98f, 0.45f, 0.15f};
+    }
     const float tableW = fb::Field::kHalfWidth * 2 + 0.42f;
     const float tableL = fb::Field::kHalfLength * 2 + 0.62f;
     r.box(W(0, kTableY - 0.04f, kTableZ), {tableW, 0.08f, tableL}, ts.wood);
@@ -1552,9 +1685,9 @@ struct App {
         Color bg = c == shopTab ? Color{0.10f, 0.50f, 0.45f}
                    : c == hoverTab ? Color{0.12f, 0.32f, 0.38f}
                                    : Color{0.08f, 0.16f, 0.24f};
-        r.box(W(shopTabX(c), kShopTabY, kMenuZ), {0.44f, 0.13f, 0.02f}, bg);
-        r.text(fb::shop::categoryName(c), W(shopTabX(c), kShopTabY, kMenuZ + 0.02f),
-               0.055f, {0.97f, 0.98f, 1.0f});
+        r.box(W(shopTabX(c), kShopTabY, kMenuZ), {0.38f, 0.13f, 0.02f}, bg);
+        fitText(r, fb::shop::categoryName(c), W(shopTabX(c), kShopTabY, kMenuZ + 0.02f),
+                0.34f, 0.055f, {0.97f, 0.98f, 1.0f});
       }
       auto textLeft = [&](const std::string& str, float x, float y, float charH,
                           Color col) {
@@ -1600,6 +1733,17 @@ struct App {
           r.box(W(px, rowY, kMenuZ + 0.045f), {0.155f, 0.080f, 0.02f}, col);
           r.box(W(px, rowY, kMenuZ + 0.055f), {0.012f, 0.080f, 0.01f},
                 item.variant == 3 ? Color{0.35f, 0.95f, 0.98f} : Color{0.95f, 0.97f, 0.98f});
+        } else if (item.category == fb::shop::kArenas) {
+          // Previa da arena: fundo tematico + mesa miniatura.
+          Color bg2 = item.variant == 0 ? Color{0.04f,0.35f,0.55f}
+                      : item.variant == 1 ? Color{0.03f,0.03f,0.16f}
+                                          : Color{0.30f,0.22f,0.20f};
+          r.box(W(px, rowY, kMenuZ + 0.035f), {0.19f, 0.105f, 0.02f}, bg2);
+          r.box(W(px, rowY - 0.018f, kMenuZ + 0.045f), {0.155f, 0.055f, 0.02f}, col);
+          r.box(W(px, rowY + 0.032f, kMenuZ + 0.045f), {0.155f, 0.016f, 0.02f},
+                item.variant == 0 ? Color{0.98f,0.85f,0.10f}
+                : item.variant == 1 ? Color{0.20f,0.95f,0.98f}
+                                    : Color{0.98f,0.30f,0.65f});
         } else {  // efeitos: tres esferas nas cores do efeito
           r.sphere(W(px - 0.045f, rowY + 0.015f, kMenuZ + 0.05f), 0.045f, col);
           r.sphere(W(px + 0.005f, rowY - 0.028f, kMenuZ + 0.05f), 0.038f,

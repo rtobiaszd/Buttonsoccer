@@ -132,6 +132,7 @@ o prestígio do item, sem efeito escondido):
 | **Mesas/campos** | Campo Clássico 0, Listrado Pro 600, Madeira Nobre 1.200, Campo Noturno 2.500, Mesa Ouro 6.000 | Visual da mesa muda de verdade: grama, madeira, alambrado e linhas (o noturno tem linhas brilhantes; a de ouro é dourada). Cada jogador vê a mesa que equipou |
 | **Caixas colecionáveis** | Sem Caixa 0, Caixa Bairro 300, Caixa Estádio 1.000, Caixa Lenda 3.000 | Acabamento/borda dos **seus** botões (borda colorida; prata com rebites; ouro com aro violeta e gema). É visual e determinístico: comprar entrega exatamente esse acabamento, **sem sorteio nem conteúdo aleatório** |
 | **Efeitos de gol** | Confete Clássico 0, Chuva Dourada 700, Fogos 1.800, Aurora 4.000 | Partículas do **seu** gol mudam de cor e comportamento (chuva dourada caindo, explosões de fogos, luzes de aurora flutuando) |
+| **Arenas (v0.8.0)** | Arena Brasil 0, Arena Espacial 1.500, Arena Urbana 2.500 | Entorno temático original modelado por código: estádio brasileiro genérico verde/amarelo/azul sem escudos/marcas, espaço com estrelas/planeta/neon, ou quadra de rua com muro e grafite genérico. Muda entorno, iluminação e cores do alambrado/linhas; **não muda regras, física nem atributos**. Cada jogador vê a arena que equipou |
 
 O código da loja (`app/src/main/cpp/shop.hpp`) já deixa documentado o ponto
 de integração de uma eventual monetização futura (pacotes de moedas

@@ -176,7 +176,7 @@ int main() {
   }
   {  // 15. Loja: catalogo completo, ids unicos/estaveis e precos do desenho
     using namespace fb::shop;
-    assert((int)catalog().size() == 26);  // 8 botoes+5 palhetas+5 mesas+4 caixas+4 efeitos
+    assert((int)catalog().size() == 29);  // 8 botoes+5 palhetas+5 mesas+4 caixas+4 efeitos+3 arenas
     for (size_t i = 0; i < catalog().size(); i++) {
       assert(!catalog()[i].id.empty() && catalog()[i].price >= 0);
       assert(catalog()[i].rarity >= kCommon && catalog()[i].rarity <= kLegendary);
@@ -207,6 +207,11 @@ int main() {
     assert(priceOf("efeito_confete_classico") == 0);
     assert(priceOf("efeito_chuva_dourada") == 700 && priceOf("efeito_fogos") == 1800);
     assert(priceOf("efeito_aurora") == 4000);
+    assert(priceOf("arena_brasil") == 0 && priceOf("arena_espacial") == 1500);
+    assert(priceOf("arena_urbana") == 2500);
+    // Arenas sao so visual: sem bonus de forca/precisao
+    for (const Item* item : itemsInCategory(kArenas))
+      assert(item->powerPct == 0 && item->precisionPct == 0);
     // Palhetas: bonus crescente, total maximo +4%
     int prevTotal = -1;
     for (const Item* item : itemsInCategory(kPaddles)) {
@@ -250,6 +255,9 @@ int main() {
     assert(w.buy("caixa_estadio") == kBought);
     assert(w.buy("efeito_fogos") == kBought);
     w.equip("mesa_madeira_nobre"); w.equip("caixa_estadio"); w.equip("efeito_fogos");
+    w.earn(1000);
+    assert(w.buy("arena_espacial") == kBought);
+    w.equip("arena_espacial");
     std::string line = w.toSaveLine();
     Wallet restored;
     assert(restored.fromSaveLine(line));
@@ -257,6 +265,7 @@ int main() {
     assert(restored.equippedVariant(kTables) == 2);
     assert(restored.equippedVariant(kBoxes) == 2);
     assert(restored.equippedVariant(kEffects) == 2);
+    assert(restored.equippedVariant(kArenas) == 1);
     // Save antigo (sem linha da loja): nao quebra, padroes valem
     Wallet old;
     assert(!old.fromSaveLine(""));

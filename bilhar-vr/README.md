@@ -76,6 +76,13 @@ impactos, proporcional à força.
   erro na loja. Quem entra como convidado ouve a caçapa e o fim de jogo
   pelo estado do host. Saída AAudio 48 kHz; se o áudio falhar, o jogo
   segue sem som.
+- **Mesa profissional (v0.5.0)**: visual refeito por código, sem assets:
+  madeira nobre com veio e bisel brilhante nas molduras, nariz das
+  almofadas, caçapas com aro de latão e rede trançada, pernas torneadas
+  com travessas, diamantes incrustados com aro dourado, feltro com
+  textura procedural e poço de luz quente, sala com piso de madeira,
+  painéis e luminária de três cúpulas sobre a mesa, sombra suave no
+  piso. Física, modos e loja inalterados.
 - **Menu e HUD (v0.3.0)**: menu principal organizado (jogar, sala 2P,
   loja, giro da mesa, realidade mista, ajuda) com botões grandes,
   destaque ao apontar e estado selecionado/indisponível visível; tela
@@ -185,8 +192,9 @@ g++ -std=c++17 -I app/src/main/cpp tests/bilhar_test.cpp -o /tmp/bilhar_test
 - `tests/bilhar_test.cpp` — testes de física/regras/loja/economia/save.
 - `tools/build-apk.sh` — build do APK sem Gradle.
 
-Package `com.rtzd.bilhar.vr`, versão 0.4.0 (versionCode 5), com loja
-interna, giro ao redor da mesa, menu/HUD e som sintetizado. Ainda não
+Package `com.rtzd.bilhar.vr`, versão 0.5.0 (versionCode 6), com loja
+interna, giro ao redor da mesa, menu/HUD, som sintetizado e mesa
+profissional detalhada. Ainda não
 testado num headset de verdade: altura da mesa, sensação da tacada,
 volume/timbre do som, zoom, passthrough e descoberta na rede aguardam
 o teste nos dois Quest.

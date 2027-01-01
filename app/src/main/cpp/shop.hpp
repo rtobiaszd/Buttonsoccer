@@ -42,11 +42,12 @@ enum Category : int {
   kTables = 2,    // mesas/campos (visual)
   kBoxes = 3,     // caixas colecionaveis visuais deterministicas
   kEffects = 4,   // efeitos de gol (particulas)
-  kCategoryCount = 5,
+  kArenas = 5,    // arenas tematicas (entorno/iluminacao, sem efeito no jogo)
+  kCategoryCount = 6,
 };
 inline const char* categoryName(int category) {
   static const char* kNames[kCategoryCount] = {"BOTOES", "PALHETAS", "MESAS",
-                                               "CAIXAS", "EFEITOS"};
+                                               "CAIXAS", "EFEITOS", "ARENAS"};
   return (category >= 0 && category < kCategoryCount) ? kNames[category] : "?";
 }
 
@@ -127,6 +128,14 @@ inline const std::vector<Item>& catalog() {
                      "EXPLOSOES DE FOGOS", 2, 0, 0});
     items.push_back({"efeito_aurora", kEffects, "AURORA", 4000, kLegendary,
                      "LUZES VERDE E VIOLETA", 3, 0, 0});
+    // Arenas tematicas originais: so entorno, iluminacao e cores da mesa/
+    // alambrado. Nao mudam regras, fisica nem atributos (sem pay-to-win).
+    items.push_back({"arena_brasil", kArenas, "ARENA BRASIL", 0, kCommon,
+                     "ESTADIO VERDE AMARELO E AZUL", 0, 0, 0});
+    items.push_back({"arena_espacial", kArenas, "ARENA ESPACIAL", 1500, kEpic,
+                     "ESTRELAS E NEON NO ESPACO", 1, 0, 0});
+    items.push_back({"arena_urbana", kArenas, "ARENA URBANA", 2500, kLegendary,
+                     "QUADRA DE RUA COM GRAFITE", 2, 0, 0});
     return items;
   }();
   return kCatalog;
@@ -234,7 +243,7 @@ struct Wallet {
   }
 
   // ---- persistencia (linha extra no save, tolerante a save antigo) ----
-  // Formato: SHOP1 owned=id1,id2 equipped=idBotao,idPalheta,idMesa,idCaixa,idEfeito
+  // Formato: SHOP1 owned=id1,id2 equipped=idBotao,idPalheta,idMesa,idCaixa,idEfeito,idArena
   std::string toSaveLine() const {
     std::string out = "SHOP1 owned=";
     bool first = true;
