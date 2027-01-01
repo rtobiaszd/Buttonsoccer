@@ -6,6 +6,7 @@
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <aaudio/AAudio.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
 #include <ifaddrs.h>
@@ -22,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "audio.hpp"
 #include "net.hpp"
 #include "physics.hpp"
 #include "shop.hpp"
@@ -209,6 +211,13 @@ struct Game {
   void pulse(int hand, float amplitude, float durationSec) {
     pulses.push_back({hand, amplitude, durationSec});
   }
+  // Som sintetizado (audio.hpp): eventos pendentes para o XrApp tocar.
+  struct SoundEvent { fbaudio::Sound kind; float strength; };
+  std::vector<SoundEvent> sounds;
+  float impactSoundCooldown = 0;  // evita metralhadora de cliques
+  void sound(fbaudio::Sound kind, float strength = 0.5f) {
+    sounds.push_back({kind, strength});
+  }
 
   Game() { syncRender(); }
   bool isGuest() const { return mode == kGuestPlay || mode == kGuestSearch; }
@@ -320,6 +329,15 @@ struct Game {
     }
   }
   void spawnImpactFx() {
+    // Clique do choque mais forte do passo (com respiro entre cliques).
+    if (!match.impacts.empty() && impactSoundCooldown <= 0) {
+      const fb::Impact* strongest = &match.impacts[0];
+      for (auto& im : match.impacts)
+        if (im.strength > strongest->strength) strongest = &im;
+      sound(strongest->ball ? fbaudio::kBallImpact : fbaudio::kImpact,
+            strongest->strength);
+      impactSoundCooldown = 0.07f;
+    }
     std::uniform_real_distribution<float> u(-1.0f, 1.0f);
     for (auto& im : match.impacts) {
       rings.push_back({im.x, im.z, 0.0f, im.strength});
@@ -341,6 +359,7 @@ struct Game {
   void updateFx(float dt) {
     if (goalAnim > 0) goalAnim = std::max(0.0f, goalAnim - dt / 1.7f);
     if (scorePulse > 0) scorePulse = std::max(0.0f, scorePulse - dt / 0.9f);
+    if (impactSoundCooldown > 0) impactSoundCooldown -= dt;
     for (auto& pt : particles) {
       pt.life -= dt; pt.vy -= 2.6f * pt.grav * dt;
       pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.z += pt.vz * dt;
@@ -394,8 +413,8 @@ struct Game {
     int newPhase = nextInt();
     int sp = nextInt(), sa = nextInt();
     if (sp != match.scorePlayer || sa != match.scoreAi) {
-      if (sa > match.scoreAi) { message = "GOOOL! VOCE MARCOU!"; pulse(-1, 1.0f, 0.35f); spawnGoalFx(fb::kAi); earnCoins(fb::kCoinsGoal, "gol"); }
-      else if (sp > match.scorePlayer) { message = "GOL DO ANFITRIAO"; pulse(-1, 0.55f, 0.18f); spawnGoalFx(fb::kPlayer); }
+      if (sa > match.scoreAi) { message = "GOOOL! VOCE MARCOU!"; pulse(-1, 1.0f, 0.35f); sound(fbaudio::kGoalFor); spawnGoalFx(fb::kAi); earnCoins(fb::kCoinsGoal, "gol"); }
+      else if (sp > match.scorePlayer) { message = "GOL DO ANFITRIAO"; pulse(-1, 0.55f, 0.18f); sound(fbaudio::kGoalAgainst); spawnGoalFx(fb::kPlayer); }
     }
     turn = newTurn;
     phase = (Phase)newPhase;
@@ -508,6 +527,7 @@ struct Game {
                 phase = kMoving;
                 turn = fb::kPlayer;  // proximo turno e do anfitriao
                 message = "PETELECO DO OUTRO JOGADOR!";
+                sound(fbaudio::kFlick, power);
                 sendState();
                 break;
               }
@@ -587,7 +607,7 @@ struct Game {
         phase = kHalfBreak; phaseTimer = fb::Clock::kBreakSeconds;
         fb::stopAll(match); aiming = false;
         message = "FIM DO 1O TEMPO. INTERVALO";
-        pulse(-1, 0.6f, 0.25f); sendState();
+        pulse(-1, 0.6f, 0.25f); sound(fbaudio::kWhistle); sendState();
       } else if (ev == 3) {
         phase = kFullTime; fb::stopAll(match); aiming = false;
         earnCoins(fb::kCoinsComplete, "partida completa");
@@ -597,7 +617,7 @@ struct Game {
         message = match.scorePlayer > match.scoreAi ? "FIM DE JOGO: AZUL VENCEU!"
                 : match.scorePlayer < match.scoreAi ? "FIM DE JOGO: VERMELHO VENCEU"
                                                     : "FIM DE JOGO: EMPATE";
-        pulse(-1, 0.9f, 0.4f); sendState();
+        pulse(-1, 0.9f, 0.4f); sound(fbaudio::kWhistleEnd); sendState();
       }
     }
     if (phase == kHalfBreak) {
@@ -605,6 +625,7 @@ struct Game {
       if (phaseTimer <= 0 && clock.half == 2 && !clock.inBreak) {
         fb::resetPositions(match); syncRender();
         turn = fb::kAi;  // saida do vermelho no 2o tempo
+        sound(fbaudio::kWhistle);
         if (mode == kVsAi) { phase = kAiWait; phaseTimer = 0.9f; message = "2O TEMPO: SAIDA DA IA"; }
         else { phase = kAim; message = "2O TEMPO: SAIDA DO VERMELHO"; }
         sendState();
@@ -631,6 +652,7 @@ struct Game {
         else
           message = goal == fb::kPlayer ? "GOOOL! VOCE MARCOU!" : "GOL DO OUTRO JOGADOR";
         pulse(-1, goal == fb::kPlayer ? 1.0f : 0.55f, goal == fb::kPlayer ? 0.35f : 0.18f);
+        sound(goal == fb::kPlayer ? fbaudio::kGoalFor : fbaudio::kGoalAgainst);
         spawnGoalFx(goal);
         if (goal == fb::kPlayer) {
           earnCoins(fb::kCoinsGoal, "gol");
@@ -659,6 +681,7 @@ struct Game {
         phase = kMoving;
         turn = fb::kPlayer;
         message = "A IA DEU O PETELECO!";
+        sound(fbaudio::kFlick, 0.6f);
       }
     } else if (phase == kGoalPause) {
       fb::step(match, dt);
@@ -689,6 +712,7 @@ struct Game {
   // Chute do jogador local (host/IA ou guest). dir em coords da fisica.
   void localFlick(int discId, float dx, float dz, float power, int hand) {
     pulse(hand, 0.35f + 0.65f * power, 0.05f + 0.09f * power);
+    sound(fbaudio::kFlick, power);
     if (mode == kGuestPlay) {
       char buf[128];
       snprintf(buf, sizeof(buf), "FBVR1 FLICK %d %.4f %.4f %.4f", discId, dx, dz, power);
@@ -863,6 +887,7 @@ struct App {
           hoverButton = b;
           if (in.triggerPressed) {
             game.pulse(h, 0.5f, 0.05f);
+            game.sound(fbaudio::kClick);
             if (b == kButtonCount - 1) {  // alterna VR / realidade mista
               if (passthroughAvailable) {
                 mixedReality = !mixedReality;
@@ -941,6 +966,7 @@ struct App {
                          item.price - wallet.coins);
                 game.message = buf;
                 game.pulse(h, 0.25f, 0.08f);
+                game.sound(fbaudio::kError);
               } else if (pendingBuyId != item.id) {
                 // Primeiro clique arma a confirmacao (nada e cobrado ainda).
                 pendingBuyId = item.id;
@@ -963,6 +989,7 @@ struct App {
                   game.saveProg();
                   game.message = "COMPRADO E EQUIPADO: " + item.name;
                   game.pulse(h, 0.9f, 0.18f);
+                  game.sound(fbaudio::kBuy);
                 } else if (result == fb::shop::kInsufficientCoins) {
                   game.message = "SALDO INSUFICIENTE. JOGUE PARA GANHAR MOEDAS";
                   game.pulse(h, 0.25f, 0.08f);
@@ -1064,6 +1091,7 @@ struct App {
           game.aimStartX = game.aimCurX = px;
           game.aimStartZ = game.aimCurZ = pz;
           game.pulse(h, 0.3f, 0.03f);
+          game.sound(fbaudio::kGrab);
           game.message = "PUXE PARA TRAS E SOLTE O GATILHO!";
         }
       }
@@ -1077,6 +1105,7 @@ struct App {
           game.aiming = false;
           if (len < 0.035f) {
             game.pulse(h, 0.2f, 0.03f);
+            game.sound(fbaudio::kError);
             game.message = "PUXADA MUITO CURTA. TENTE DE NOVO";
           } else {
             float power = std::min(1.0f, len / 0.42f);
@@ -1605,8 +1634,48 @@ struct Swapchain {
   GLuint depthRb = 0;
 };
 
+// Saida de audio AAudio (48 kHz estereo float). Falha aqui nao derruba o
+// jogo: sem stream, os sons sao apenas descartados.
+struct AudioPlayer {
+  fbaudio::Mixer mixer;
+  AAudioStream* stream = nullptr;
+  static aaudio_data_callback_result_t onData(AAudioStream* stream, void* user,
+                                              void* data, int32_t frames) {
+    auto* self = (AudioPlayer*)user;
+    int channels = AAudioStream_getChannelCount(stream);
+    int rate = AAudioStream_getSampleRate(stream);
+    self->mixer.render((float*)data, frames, channels, rate);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+  }
+  bool start() {
+    AAudioStreamBuilder* builder = nullptr;
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) return false;
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setChannelCount(builder, 2);
+    AAudioStreamBuilder_setSampleRate(builder, 48000);
+    AAudioStreamBuilder_setDataCallback(builder, onData, this);
+    aaudio_result_t r = AAudioStreamBuilder_openStream(builder, &stream);
+    AAudioStreamBuilder_delete(builder);
+    if (r != AAUDIO_OK || !stream) { stream = nullptr; return false; }
+    if (AAudioStream_requestStart(stream) != AAUDIO_OK) {
+      AAudioStream_close(stream); stream = nullptr; return false;
+    }
+    return true;
+  }
+  void stop() {
+    if (!stream) return;
+    AAudioStream_requestStop(stream);
+    AAudioStream_close(stream);
+    stream = nullptr;
+  }
+};
+
 struct XrApp {
   App app;
+  AudioPlayer audio;
   XrInstance instance = XR_NULL_HANDLE;
   XrSystemId system = XR_NULL_SYSTEM_ID;
   XrSession session = XR_NULL_HANDLE;
@@ -1754,6 +1823,7 @@ struct XrApp {
     if (hasPassthrough) initPassthrough();
     glGenFramebuffers(1, &framebuffer);
     app.game.localIp = localIpAddress();
+    if (!audio.start()) LOGE("Audio indisponivel; seguindo sem som");
     return true;
   }
 
@@ -2042,6 +2112,8 @@ struct XrApp {
       }
     }
     app.game.pulses.clear();
+    for (auto& ev : app.game.sounds) audio.mixer.play(ev.kind, ev.strength);
+    app.game.sounds.clear();
 
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView layerViews[2]{};
@@ -2122,6 +2194,7 @@ struct XrApp {
   }
 
   void shutdown() {
+    audio.stop();
     app.game.udp.close();
     if (passthroughLayer != XR_NULL_HANDLE && destroyPassthroughLayer)
       destroyPassthroughLayer(passthroughLayer);

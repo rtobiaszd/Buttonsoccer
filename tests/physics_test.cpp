@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include "audio.hpp"
 #include "physics.hpp"
 #include "shop.hpp"
 
@@ -281,6 +282,47 @@ int main() {
       }
     assert(sawCoins500);
   }
-  std::printf("OK: 18 testes de fisica/progressao/times/loja (C++) passaram\n");
+  {  // 19. Som sintetizado: partituras validas e mixer limitado
+    using namespace fbaudio;
+    const Sound all[] = {kClick, kGrab, kFlick, kImpact, kBallImpact,
+                         kGoalFor, kGoalAgainst, kWhistle, kWhistleEnd,
+                         kBuy, kError};
+    for (Sound snd : all) {
+      auto notes = scoreFor(snd, 1.0f);
+      assert(!notes.empty());
+      for (const Note& n : notes) {
+        assert(n.freq > 0 && n.freqEnd > 0 && n.duration > 0);
+        assert(n.amplitude > 0 && n.amplitude <= 0.65f);
+        assert(n.delay >= 0 && n.delay + n.duration < 2.0f);
+      }
+    }
+    // Forca maior = peteleco mais alto e mais longo; fora da faixa e grampeada
+    assert(scoreFor(kFlick, 1.0f)[0].amplitude > scoreFor(kFlick, 0.0f)[0].amplitude);
+    assert(scoreFor(kFlick, 9.0f)[0].amplitude == scoreFor(kFlick, 1.0f)[0].amplitude);
+    assert(scoreFor(kGoalFor, 0.5f).size() > scoreFor(kGoalAgainst, 0.5f).size());
+    // Mixer: silencio sem eventos, som audivel e sempre dentro de +-1
+    Mixer mixer;
+    float buf[4800 * 2];
+    mixer.render(buf, 4800, 2, 48000);
+    for (float v : buf) assert(v == 0.0f);
+    mixer.play(kGoalFor);
+    mixer.play(kFlick, 1.0f);
+    assert(mixer.queuedForTest() > 0);
+    float peak = 0;
+    for (int chunk = 0; chunk < 20; chunk++) {
+      mixer.render(buf, 4800, 2, 48000);
+      for (float v : buf) {
+        assert(v >= -1.0f && v <= 1.0f);
+        peak = std::max(peak, std::fabs(v));
+      }
+    }
+    assert(peak > 0.05f);  // tocou de verdade
+    // Depois de ~2 s volta ao silencio (vozes encerram)
+    mixer.render(buf, 4800, 2, 48000);
+    float tail = 0;
+    for (float v : buf) tail = std::max(tail, std::fabs(v));
+    assert(tail < 0.001f);
+  }
+  std::printf("OK: 19 testes de fisica/progressao/times/loja/som (C++) passaram\n");
   return 0;
 }

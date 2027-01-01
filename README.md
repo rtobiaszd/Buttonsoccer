@@ -44,7 +44,10 @@ puxe para trás e solte**. A seta mostra direção e força (verde → vermelho)
 força máxima com ~42 cm de puxada no plano da mesa. Puxada muito curta
 (< 3,5 cm) cancela o chute. O controle vibra ao agarrar o botão e no
 peteleco, com intensidade proporcional à força; gol vibra nos dois
-controles.
+controles. Desde a v0.6.0 há **som sintetizado** (sem assets): clique de
+menu, agarrar, estalo do peteleco proporcional à força, clique das
+colisões (bola x botão mais agudo), apito no intervalo/2º tempo, três
+apitos no fim, gol com apito + arpejo + torcida e compra na loja.
 
 ### A partida (v0.2.0)
 
@@ -199,14 +202,17 @@ g++ -std=c++17 -O2 -I app/src/main/cpp tests/physics_test.cpp -o /tmp/fbtest && 
   persistência compatível com o save antigo; ponto de IAP futuro apenas
   documentado, sem cobrança ativa.
 - `app/src/main/cpp/render.hpp` — renderização OpenGL ES 3 mínima e texto.
+- `app/src/main/cpp/audio.hpp` — som sintetizado (partituras + mixer sem
+  trava); a saída AAudio fica em `main.cpp` e falha de áudio não derruba o jogo.
 - `app/src/main/cpp/net.hpp` — UDP local: descoberta e sincronização.
 - `app/src/main/AndroidManifest.xml` — manifesto VR do Quest (OpenXR,
   categoria VR, permissões de rede local).
 - `third_party/openxr/` — headers e loader OpenXR oficiais do Khronos
   (Apache-2.0/MIT, ver `LICENSE-openxr-loader.txt`), versão 1.1.54.
 - `tools/build-apk.sh` — build completo do APK.
-- `tests/physics_test.cpp` — testes no host: física, progressão, times e
-  loja (catálogo/preços, compra, saldo insuficiente, equipar, persistência).
+- `tests/physics_test.cpp` — testes no host: física, progressão, times,
+  loja (catálogo/preços, compra, saldo insuficiente, equipar, persistência)
+  e som sintetizado (partituras, mixer limitado, silêncio ao fim).
 
 ## Suporte e privacidade
 
@@ -222,7 +228,7 @@ g++ -std=c++17 -O2 -I app/src/main/cpp tests/physics_test.cpp -o /tmp/fbtest && 
 
 - Ainda não testado num Quest de verdade: altura da mesa (78 cm),
   sensibilidade da puxada e desempenho precisam do teste no headset.
-- Sem hand tracking (o gesto é com o controle), sem som, sem faltas/lateral.
+- Sem hand tracking (o gesto é com o controle), sem faltas/lateral.
 - Multiplayer só na mesma rede local; roteador com isolamento de clientes
   (comum em rede de convidados) bloqueia a descoberta.
 - Não é publicação na loja: é sideload para teste. Canal Alpha privado ou
