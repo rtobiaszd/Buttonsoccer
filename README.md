@@ -42,7 +42,9 @@ volta a procurar a sala e o anfitrião volta a anunciar, mantendo o placar.
 Aponte o raio do controle para um botão do seu time, **segure o gatilho,
 puxe para trás e solte**. A seta mostra direção e força (verde → vermelho);
 força máxima com ~42 cm de puxada no plano da mesa. Puxada muito curta
-(< 3,5 cm) cancela o chute.
+(< 3,5 cm) cancela o chute. O controle vibra ao agarrar o botão e no
+peteleco, com intensidade proporcional à força; gol vibra nos dois
+controles.
 
 ## Instalar no Quest (modo desenvolvedor / sideload)
 

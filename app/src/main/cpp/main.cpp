@@ -62,6 +62,13 @@ struct Game {
   // Posicoes suavizadas para render (guest interpola pacotes)
   float renderX[13], renderZ[13];
   std::mt19937 rng{std::random_device{}()};
+  // Feedback haptico: pulsos pendentes para o XrApp aplicar nos controles.
+  // hand: 0 esquerda, 1 direita, -1 as duas.
+  struct Pulse { int hand; float amplitude; float durationSec; };
+  std::vector<Pulse> pulses;
+  void pulse(int hand, float amplitude, float durationSec) {
+    pulses.push_back({hand, amplitude, durationSec});
+  }
 
   Game() { syncRender(); }
   bool isGuest() const { return mode == kGuestPlay || mode == kGuestSearch; }
@@ -123,8 +130,8 @@ struct Game {
     int newPhase = nextInt();
     int sp = nextInt(), sa = nextInt();
     if (sp != match.scorePlayer || sa != match.scoreAi) {
-      if (sa > match.scoreAi) message = "GOOOL! VOCE MARCOU!";
-      else if (sp > match.scorePlayer) message = "GOL DO ANFITRIAO";
+      if (sa > match.scoreAi) { message = "GOOOL! VOCE MARCOU!"; pulse(-1, 1.0f, 0.35f); }
+      else if (sp > match.scorePlayer) { message = "GOL DO ANFITRIAO"; pulse(-1, 0.55f, 0.18f); }
     }
     turn = newTurn;
     phase = (Phase)newPhase;
@@ -270,6 +277,7 @@ struct Game {
           message = goal == fb::kPlayer ? "GOOOL! VOCE MARCOU!" : "GOL DA IA. BOLA NO CENTRO";
         else
           message = goal == fb::kPlayer ? "GOOOL! VOCE MARCOU!" : "GOL DO OUTRO JOGADOR";
+        pulse(-1, goal == fb::kPlayer ? 1.0f : 0.55f, goal == fb::kPlayer ? 0.35f : 0.18f);
         sendState();
       } else if (fb::allStopped(match)) {
         fb::stopAll(match);
@@ -317,7 +325,8 @@ struct Game {
   }
 
   // Chute do jogador local (host/IA ou guest). dir em coords da fisica.
-  void localFlick(int discId, float dx, float dz, float power) {
+  void localFlick(int discId, float dx, float dz, float power, int hand) {
+    pulse(hand, 0.35f + 0.65f * power, 0.05f + 0.09f * power);
     if (mode == kGuestPlay) {
       char buf[128];
       snprintf(buf, sizeof(buf), "FBVR1 FLICK %d %.4f %.4f %.4f", discId, dx, dz, power);
@@ -436,6 +445,7 @@ struct App {
         if (b >= 0) {
           hoverButton = b;
           if (in.triggerPressed) {
+            game.pulse(h, 0.5f, 0.05f);
             game.localIp = localIpAddress();
             game.startMode(kButtons[b].mode);
             return;
@@ -467,6 +477,7 @@ struct App {
           game.aimDiscId = bestId;
           game.aimStartX = game.aimCurX = px;
           game.aimStartZ = game.aimCurZ = pz;
+          game.pulse(h, 0.3f, 0.03f);
           game.message = "PUXE PARA TRAS E SOLTE O GATILHO!";
         }
       }
@@ -479,10 +490,11 @@ struct App {
           int discId = game.aimDiscId;
           game.aiming = false;
           if (len < 0.035f) {
+            game.pulse(h, 0.2f, 0.03f);
             game.message = "PUXADA MUITO CURTA. TENTE DE NOVO";
           } else {
             float power = std::min(1.0f, len / 0.42f);
-            game.localFlick(discId, dx, dz, power);
+            game.localFlick(discId, dx, dz, power, h);
           }
         }
       }
@@ -679,7 +691,7 @@ struct XrApp {
   XrActionSet actionSet = XR_NULL_HANDLE;
   XrAction aimAction = XR_NULL_HANDLE, triggerAction = XR_NULL_HANDLE,
            squeezeAction = XR_NULL_HANDLE, primaryAction = XR_NULL_HANDLE,
-           secondaryAction = XR_NULL_HANDLE;
+           secondaryAction = XR_NULL_HANDLE, hapticAction = XR_NULL_HANDLE;
   XrPath handPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
   XrSpace handSpaces[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
   Swapchain swapchains[2];
@@ -832,6 +844,7 @@ struct XrApp {
     if (!makeAction("squeeze", XR_ACTION_TYPE_FLOAT_INPUT, squeezeAction)) return false;
     if (!makeAction("primary", XR_ACTION_TYPE_BOOLEAN_INPUT, primaryAction)) return false;
     if (!makeAction("secondary", XR_ACTION_TYPE_BOOLEAN_INPUT, secondaryAction)) return false;
+    if (!makeAction("haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, hapticAction)) return false;
 
     XrPath profile;
     xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &profile);
@@ -851,6 +864,8 @@ struct XrApp {
     bind(primaryAction, "/user/hand/right/input/a/click");
     bind(secondaryAction, "/user/hand/left/input/y/click");
     bind(secondaryAction, "/user/hand/right/input/b/click");
+    bind(hapticAction, "/user/hand/left/output/haptic");
+    bind(hapticAction, "/user/hand/right/output/haptic");
     XrInteractionProfileSuggestedBinding sugg{
         XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, nullptr, profile,
         (uint32_t)bindings.size(), bindings.data()};
@@ -1028,6 +1043,20 @@ struct XrApp {
     readHands(frameState.predictedDisplayTime, hands);
     app.handleInput(hands);
     app.game.update(dt);
+    for (auto& pulse : app.game.pulses) {
+      for (int h = 0; h < 2; h++) {
+        if (pulse.hand >= 0 && pulse.hand != h) continue;
+        XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO};
+        info.action = hapticAction;
+        info.subactionPath = handPaths[h];
+        XrHapticVibration vibration{XR_TYPE_HAPTIC_VIBRATION};
+        vibration.duration = (XrDuration)(pulse.durationSec * 1e9f);
+        vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
+        vibration.amplitude = pulse.amplitude;
+        xrApplyHapticFeedback(session, &info, (const XrHapticBaseHeader*)&vibration);
+      }
+    }
+    app.game.pulses.clear();
 
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView layerViews[2]{};
