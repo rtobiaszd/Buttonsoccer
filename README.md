@@ -122,6 +122,16 @@ g++ -std=c++17 -O2 -I app/src/main/cpp tests/physics_test.cpp -o /tmp/fbtest && 
 - `tools/build-apk.sh` — build completo do APK.
 - `tests/physics_test.cpp` — testes da física no host.
 
+## Suporte e privacidade
+
+- **Suporte**: dúvidas, problemas ou sugestões, abra uma issue no
+  repositório oficial: <https://github.com/rtobiaszd/Buttonsoccer/issues>
+- **Política de privacidade**: o jogo não coleta dados pessoais, não tem
+  contas, anúncios, compras no app nem analytics; o modo dois jogadores usa
+  só a rede Wi-Fi local entre os dois headsets. Detalhes em
+  [PRIVACY.md](PRIVACY.md)
+  (<https://github.com/rtobiaszd/Buttonsoccer/blob/main/PRIVACY.md>).
+
 ## Limites conhecidos deste protótipo
 
 - Ainda não testado num Quest de verdade: altura da mesa (78 cm),
