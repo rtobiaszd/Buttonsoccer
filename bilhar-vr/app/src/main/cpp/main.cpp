@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "bilhar.hpp"
+#include "shop.hpp"
 #include "net.hpp"
 #include "render.hpp"
 
@@ -36,7 +37,7 @@ double nowSec() {
   return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
 }
 
-enum Screen { kMenu, kPlay, kCollection };
+enum Screen { kMenu, kPlay, kShop };
 enum Role { kSolo, kVsAi, kHost, kGuest };
 enum Phase { kAim, kMoving, kAiWait, kOver };
 
@@ -64,7 +65,7 @@ struct Game {
   std::string localIp;
   int guestMaterial = 0;
   // Animacoes
-  struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size; Color color; };
+  struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size; Color color; float grav = 1.0f; };
   struct RingFx { float x, z, age, strength; };
   std::vector<Particle> particles;
   std::vector<RingFx> rings;
@@ -72,8 +73,9 @@ struct Game {
   float renderX[16], renderZ[16];
   bool renderActive[16];
   std::mt19937 rng{std::random_device{}()};
-  // Progressao (moedas/materiais de taco, carteira futura compartilhada)
-  bv::Progression prog;
+  // Carteira/loja (moedas, inventario e equipados; futura carteira
+  // compartilhada com o futebol de botao). Ver shop.hpp.
+  bv::Wallet prog;
   std::string savePath;
   bool matchAwarded = false;
 
@@ -90,23 +92,26 @@ struct Game {
     return match.turn == myTurnIndex();
   }
 
+  // Save compativel: 1a linha e o formato antigo (moedas/desbloqueado/
+  // taco); linhas seguintes guardam inventario/equipados da loja.
+  // Leitura tolerante a saves antigos e a campos desconhecidos.
   void loadProg() {
     if (savePath.empty()) return;
     FILE* f = fopen(savePath.c_str(), "r");
     if (!f) return;
-    int c = 0, u = 0, e = 0;
-    if (fscanf(f, "%d %d %d", &c, &u, &e) == 3) {
-      prog.coins = std::max(0, c);
-      prog.unlocked = std::max(0, std::min(bv::kCueMaterialCount - 1, u));
-      prog.equipped = std::max(0, std::min(prog.unlocked, e));
-    }
+    std::string text;
+    char buf[512];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
     fclose(f);
+    if (!text.empty()) prog.deserialize(text);
   }
   void saveProg() {
     if (savePath.empty()) return;
     FILE* f = fopen(savePath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%d %d %d\n", prog.coins, prog.unlocked, prog.equipped);
+    std::string text = prog.serialize();
+    fwrite(text.data(), 1, text.size(), f);
     fclose(f);
   }
 
@@ -164,21 +169,40 @@ struct Game {
                            {0.98f, 0.90f, 0.55f}});
     }
   }
+  // Efeito de encacapar equipado na loja muda as particulas de verdade:
+  // 0 confete classico, 1 brilho dourado (flutua), 2 fogos (explosao
+  // maior), 3 aurora (verde/violeta, queda lenta).
   void spawnPocketFx(float x, float z) {
     pocketAnim = 1.0f;
+    int variant = prog.equippedVariant(bv::kCatFx);
     std::uniform_real_distribution<float> ang(0, 6.283f), spd(0.2f, 0.8f);
-    const Color cols[4] = {{0.98f,0.80f,0.15f},{0.15f,0.75f,0.35f},
-                           {0.20f,0.45f,0.95f},{0.92f,0.25f,0.30f}};
-    for (int i = 0; i < 36; i++) {
-      float a = ang(rng), s = spd(rng);
-      particles.push_back({x, kTableY + 0.05f, z, std::cos(a) * s, 1.1f + s,
-                           std::sin(a) * s, 0, 0.9f, 0.011f, cols[i % 4]});
+    const Color confete[4] = {{0.98f,0.80f,0.15f},{0.15f,0.75f,0.35f},
+                              {0.20f,0.45f,0.95f},{0.92f,0.25f,0.30f}};
+    const Color dourado[4] = {{0.99f,0.85f,0.30f},{1.00f,0.96f,0.75f},
+                              {0.95f,0.70f,0.20f},{1.00f,0.90f,0.50f}};
+    const Color fogos[4] = {{0.98f,0.40f,0.20f},{0.30f,0.80f,0.98f},
+                            {0.98f,0.85f,0.25f},{0.95f,0.35f,0.85f}};
+    const Color aurora[4] = {{0.25f,0.95f,0.70f},{0.65f,0.35f,0.98f},
+                             {0.30f,0.85f,0.95f},{0.55f,0.98f,0.45f}};
+    const Color* cols = confete;
+    int count = 36;
+    float vyBase = 1.1f, life = 0.9f, size = 0.011f, grav = 1.0f, spread = 1.0f;
+    if (variant == 1) { cols = dourado; count = 44; vyBase = 0.7f; life = 1.35f; size = 0.009f; grav = 0.42f; }
+    if (variant == 2) { cols = fogos; count = 72; vyBase = 1.7f; life = 1.1f; size = 0.010f; grav = 1.25f; spread = 1.5f; }
+    if (variant == 3) { cols = aurora; count = 52; vyBase = 0.85f; life = 1.6f; size = 0.012f; grav = 0.28f; spread = 0.8f; }
+    if (variant == 2) rings.push_back({x, z, 0, 1.4f});
+    for (int i = 0; i < count; i++) {
+      float a = ang(rng), s = spd(rng) * spread;
+      particles.push_back({x, kTableY + 0.05f, z, std::cos(a) * s, vyBase + s,
+                           std::sin(a) * s, 0, life, size, cols[i % 4], grav});
     }
   }
 
   // Tacada local (solo/IA/host executam; guest envia intencao).
   void localShoot(float dx, float dz, float power_, float spin_, int hand) {
     if (phase != kAim || match.over) return;
+    // Giz equipado: bonus pequeno de efeito (teto +5%, ver shop.hpp).
+    spin_ = std::max(-1.0f, std::min(1.0f, spin_ * (1.0f + prog.chalkSpinBonus())));
     if (role == kGuest) {
       if (!guestConnected) { message = "AGUARDANDO CONEXAO COM A SALA"; return; }
       char buf[128];
@@ -196,24 +220,32 @@ struct Game {
 
   void onShotFinished() {
     int beforeScore = match.score[0] + match.score[1];
+    int shooter = match.turn;  // quem tacou (antes de resolver a vez)
     int pocketedObjs = 0;
     for (int n : match.table.ev.pocketed) if (n != 0) pocketedObjs++;
     std::string msg = match.resolveShot();
     message = msg;
-    if (pocketedObjs > 0) {
-      pulse(-1, 0.8f, 0.16f);
-      if (role != kGuest) awardCoins(pocketedObjs * 5, "encacapar");
+    if (pocketedObjs > 0) pulse(-1, 0.8f, 0.16f);
+    // Moedas so pela propria tacada (nao pela da IA/do outro jogador).
+    // Guest nao credita aqui: a fisica e do host (limite conhecido).
+    bool mine = role != kGuest && shooter == myTurnIndex();
+    bool caromPoint = match.table.mode == bv::kCarom &&
+                      match.score[shooter] > 0 &&
+                      match.score[0] + match.score[1] > beforeScore;
+    if (mine) {
+      int reward = bv::shotReward(pocketedObjs, caromPoint);
+      if (reward > 0) {
+        awardCoins(reward, "tacada");
+        if (pocketedObjs >= 2)
+          message = msg + "  +" + std::to_string(reward) + " MOEDAS (TACADA DUPLA)";
+      }
     }
-    if (match.table.mode == bv::kCarom && match.score[0] + match.score[1] > beforeScore &&
-        role != kGuest)
-      awardCoins(10, "carambola");
     if (match.over) {
       phase = kOver;
       if (!matchAwarded && role != kGuest) {
         matchAwarded = true;
-        awardCoins(30, "partida completa");
-        if (match.winner == 0) awardCoins(50, "vitoria");
-        else if (match.winner < 0) awardCoins(20, "empate");
+        awardCoins(bv::matchReward(match.winner == 0, match.winner < 0),
+                   "partida/vitoria");
       }
       if (match.winner == myTurnIndex()) pulse(-1, 1.0f, 0.35f);
     } else if (role == kVsAi && match.turn == 1) {
@@ -388,7 +420,7 @@ struct Game {
     pocketAnim = std::max(0.0f, pocketAnim - dt * 1.4f);
     for (auto& p : particles) {
       p.life += dt;
-      p.vy -= 2.6f * dt;
+      p.vy -= 2.6f * p.grav * dt;
       p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
       if (p.y < kTableY + 0.01f) { p.y = kTableY + 0.01f; p.vy *= -0.35f; }
     }
@@ -479,12 +511,16 @@ struct App {
   Renderer renderer;
   float yOffset = 0;
   int hoverButton = -1;
+  // Loja: aba atual, item com compra armada (1o clique) e hover por raio.
+  int shopCategory = bv::kCatCue;
+  std::string shopConfirmId;
+  int hoverShopTab = -1, hoverShopItem = -1;
   float zoom = 1.0f, zoomTarget = 1.0f;
   bool passthroughAvailable = false;
   bool mixedReality = false;
 
   struct MenuItem { std::string label; int action; float y; };
-  // action: 0..3 modo vs IA/treino, 4 criar sala, 5 entrar, 6 colecao, 7 VR/MR, 8 tipo sala
+  // action: 0..3 modo vs IA/treino, 4 criar sala, 5 entrar, 6 loja, 7 VR/MR, 8 tipo sala
   std::vector<MenuItem> menuItems() const {
     std::vector<MenuItem> items;
     float y = 1.86f;
@@ -499,7 +535,7 @@ struct App {
     add(std::string("TIPO DA SALA: ") + bv::modeName(game.gameMode), 8);
     add("CRIAR SALA (2 JOGADORES)", 4);
     add("ENTRAR NA SALA", 5);
-    add("COLECAO DE TACOS", 6);
+    add("LOJA", 6);
     add(mixedReality ? "MODO: REALIDADE MISTA" : "MODO: VR COMPLETO", 7);
     return items;
   }
@@ -528,8 +564,15 @@ struct App {
     return true;
   }
 
+  // Geometria da loja (painel em kMenuZ, coordenadas de rayPanel).
+  static float shopTabX(int cat) { return -0.76f + cat * 0.38f; }
+  static constexpr float kShopTabY = 1.66f;
+  static float shopRowY(int i) { return 1.48f - i * 0.135f; }
+
   void handleInput(const HandInput hands[2], float dt) {
     hoverButton = -1;
+    hoverShopTab = -1;
+    hoverShopItem = -1;
     for (int h = 0; h < 2; h++) {
       float axis = hands[h].thumbY;
       if (std::fabs(axis) > 0.35f && !game.aiming)
@@ -557,7 +600,7 @@ struct App {
               else if (a == 3) game.startMatch(bv::kFree, kSolo);
               else if (a == 4) game.startMatch(game.gameMode, kHost);
               else if (a == 5) game.startMatch(game.gameMode, kGuest);
-              else if (a == 6) game.screen = kCollection;
+              else if (a == 6) { game.screen = kShop; shopConfirmId.clear(); game.message = "LOJA: ESCOLHA UMA ABA"; }
               else if (a == 8) {
                 game.gameMode = (game.gameMode + 1) % 4;
                 game.message = std::string("TIPO DA SALA: ") + bv::modeName(game.gameMode);
@@ -576,32 +619,81 @@ struct App {
         }
         continue;
       }
-      if (game.screen == kCollection) {
-        if (in.secondaryPressed) { game.screen = kMenu; return; }
+      if (game.screen == kShop) {
+        // B cancela a confirmacao armada; sem confirmacao, volta ao menu.
+        if (in.secondaryPressed) {
+          if (!shopConfirmId.empty()) {
+            shopConfirmId.clear();
+            game.message = "COMPRA CANCELADA";
+          } else {
+            game.screen = kMenu;
+            game.message = "ESCOLHA UM MODO";
+          }
+          return;
+        }
         float px, py;
-        if (rayPanel(in.ray, px, py) && in.triggerPressed && std::fabs(px) < 0.95f) {
-          for (int i = 0; i < bv::kCueMaterialCount; i++) {
-            float rowY = 1.62f - i * 0.155f;
-            if (std::fabs(py - rowY) <= 0.072f) {
-              if (i <= game.prog.unlocked) {
-                game.prog.equip(i);
+        if (rayPanel(in.ray, px, py)) {
+          // Abas de categoria
+          for (int c = 0; c < bv::kCatCount; c++) {
+            if (std::fabs(px - shopTabX(c)) <= 0.18f &&
+                std::fabs(py - kShopTabY) <= 0.055f) {
+              hoverShopTab = c;
+              if (in.triggerPressed) {
+                shopCategory = c;
+                shopConfirmId.clear();
+                game.message = std::string("LOJA: ") + bv::shopCategoryName(c);
+                game.pulse(h, 0.4f, 0.04f);
+                return;
+              }
+            }
+          }
+          // Itens da aba
+          auto items = bv::shopItemsInCategory(shopCategory);
+          for (size_t i = 0; i < items.size(); i++) {
+            if (std::fabs(px) > 0.95f ||
+                std::fabs(py - shopRowY((int)i)) > 0.062f)
+              continue;
+            hoverShopItem = (int)i;
+            if (!in.triggerPressed) continue;
+            const bv::ShopItem& it = *items[i];
+            if (game.prog.owns(it.id)) {
+              game.prog.equip(it.id);
+              game.saveProg();
+              shopConfirmId.clear();
+              game.message = std::string("EQUIPADO: ") + it.name;
+              game.pulse(h, 0.5f, 0.05f);
+            } else if (it.category == bv::kCatCue &&
+                       it.variant > game.prog.unlocked + 1) {
+              shopConfirmId.clear();
+              game.message = "DESBLOQUEIE O TACO ANTERIOR PRIMEIRO";
+              game.pulse(h, 0.25f, 0.08f);
+            } else if (game.prog.coins < it.price) {
+              shopConfirmId.clear();
+              game.message = "MOEDAS INSUFICIENTES: FALTAM " +
+                             std::to_string(it.price - game.prog.coins);
+              game.pulse(h, 0.25f, 0.08f);
+            } else if (shopConfirmId != it.id) {
+              // 1o clique arma a confirmacao; nada e debitado ainda.
+              shopConfirmId = it.id;
+              game.message = "CONFIRMAR " + std::string(it.name) + " POR " +
+                             std::to_string(it.price) +
+                             " MOEDAS? CLIQUE DE NOVO (B CANCELA)";
+              game.pulse(h, 0.4f, 0.04f);
+            } else {
+              // 2o clique no mesmo item confirma a compra validada.
+              bv::BuyResult res = game.prog.buy(it.id);
+              shopConfirmId.clear();
+              if (res == bv::kBought) {
                 game.saveProg();
-                game.message = std::string("TACO EQUIPADO: ") + bv::kCueMaterials[i].name;
-                game.pulse(h, 0.5f, 0.05f);
-              } else if (i == game.prog.unlocked + 1) {
-                if (game.prog.buyNext()) {
-                  game.saveProg();
-                  game.message = std::string("DESBLOQUEADO: ") + bv::kCueMaterials[i].name;
-                  game.pulse(h, 0.9f, 0.18f);
-                } else {
-                  game.message = "MOEDAS INSUFICIENTES. JOGUE PARA GANHAR";
-                  game.pulse(h, 0.25f, 0.08f);
-                }
+                game.message = "COMPRADO E EQUIPADO: " + std::string(it.name) +
+                               "  SALDO " + std::to_string(game.prog.coins);
+                game.pulse(h, 0.9f, 0.18f);
               } else {
-                game.message = "DESBLOQUEIE O ANTERIOR PRIMEIRO";
+                game.message = "COMPRA NAO REALIZADA";
                 game.pulse(h, 0.25f, 0.08f);
               }
             }
+            return;
           }
         }
         continue;
@@ -671,7 +763,7 @@ struct App {
       drawAim(r);
     drawPanel(r, W);
     if (game.screen == kMenu) drawMenu(r, W);
-    if (game.screen == kCollection) drawCollection(r, W);
+    if (game.screen == kShop) drawShop(r, W);
     // Raios dos controles
     for (int h = 0; h < 2; h++) {
       if (!hands[h].ray.valid) continue;
@@ -687,10 +779,19 @@ struct App {
     const float railW = 0.11f;
     const float tableW = bv::kHalfW * 2 + railW * 2;
     const float tableL = bv::kHalfL * 2 + railW * 2;
+    // Feltro/mesa equipados na loja. Com o Verde Classico (padrao), o
+    // pool 8-ball mantem o feltro azul que e a identidade do modo;
+    // equipar outro feltro vale para todos os modos.
+    const bv::ShopItem* feltItem = game.prog.equippedItem(bv::kCatFelt);
     Color wood{0.36f, 0.21f, 0.11f}, woodDark{0.24f, 0.14f, 0.07f};
-    Color felt = game.match.table.mode == bv::kPool8
-                     ? Color{0.05f, 0.32f, 0.55f}
-                     : Color{0.05f, 0.42f, 0.22f};
+    Color felt{0.05f, 0.42f, 0.22f};
+    if (feltItem) {
+      felt = {feltItem->color.r, feltItem->color.g, feltItem->color.b};
+      wood = {feltItem->color2.r, feltItem->color2.g, feltItem->color2.b};
+      woodDark = {wood.r * 0.68f, wood.g * 0.68f, wood.b * 0.68f};
+      if (feltItem->variant == 0 && game.match.table.mode == bv::kPool8)
+        felt = {0.05f, 0.32f, 0.55f};
+    }
     Color feltDark = {felt.r * 0.82f, felt.g * 0.82f, felt.b * 0.82f};
     // Corpo e pernas
     r.box(W(0, kTableY - 0.09f, kTableZ), {tableW, 0.14f, tableL}, woodDark);
@@ -719,14 +820,23 @@ struct App {
       r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + 0.018f)),
             {bv::kHalfW * 2, 0.045f, 0.036f}, feltDark);
     }
-    // Veios da madeira nas molduras laterais
+    // Veios/faixas nas molduras laterais, no tom da moldura equipada.
     for (int i = 0; i < 12; i++) {
       float z = -tableL * 0.5f + (i + 0.5f) * tableL / 12.0f;
-      float tone = 0.30f + 0.12f * std::fabs(std::sin(i * 2.3f));
+      float tone = 0.85f + 0.30f * std::fabs(std::sin(i * 2.3f));
       for (float sx : {-1.0f, 1.0f})
         r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.029f, kTableZ + z),
               {railW - 0.01f, 0.004f, tableL / 12.0f - 0.006f},
-              {tone + 0.10f, tone * 0.60f, tone * 0.32f});
+              {wood.r * tone, wood.g * tone, wood.b * tone});
+    }
+    // Bloco de giz equipado sobre a moldura (cor muda com o item).
+    if (const bv::ShopItem* chalk = game.prog.equippedItem(bv::kCatChalk)) {
+      r.box(W(bv::kHalfW + railW * 0.5f, cushionY + 0.045f, kTableZ - 0.55f),
+            {0.045f, 0.030f, 0.045f},
+            {chalk->color.r, chalk->color.g, chalk->color.b});
+      r.box(W(bv::kHalfW + railW * 0.5f, cushionY + 0.062f, kTableZ - 0.55f),
+            {0.036f, 0.006f, 0.036f},
+            {chalk->color2.r, chalk->color2.g, chalk->color2.b});
     }
     // Diamantes nas tabelas
     for (int i = -3; i <= 3; i++) {
@@ -773,10 +883,14 @@ struct App {
       r.disc(physToWorld(game.renderX[i] + 0.012f, game.renderZ[i] + 0.012f,
                          kTableY + 0.007f),
              bv::kBallR * 2.15f, 0.003f, {0.02f, 0.10f, 0.05f});
-      bv::RGB c = bv::ballColor(b.number, game.match.table.mode);
+      // Acabamento das bolas equipado na loja (classicas/perola/neon/ouro).
+      int finish = game.prog.equippedVariant(bv::kCatBalls);
+      bv::RGB c = bv::ballFinishColor(
+          bv::ballColor(b.number, game.match.table.mode), finish);
       Color col{c.r, c.g, c.b};
+      bv::RGB wc = bv::ballFinishColor({0.96f, 0.95f, 0.92f}, finish);
       if (bv::isStripe(b.number) && game.match.table.mode != bv::kCarom) {
-        r.sphere(pos, bv::kBallR * 2, {0.96f, 0.95f, 0.92f});
+        r.sphere(pos, bv::kBallR * 2, {wc.r, wc.g, wc.b});
         r.cyl(pos, {bv::kBallR * 2.02f, bv::kBallR * 1.05f, bv::kBallR * 2.02f}, col);
       } else {
         r.sphere(pos, bv::kBallR * 2, col);
@@ -818,7 +932,12 @@ struct App {
     Vec3 mid = tip + (butt - tip) * 0.45f;
     r.beam(tip, mid, 0.016f, {0.88f, 0.76f, 0.55f});          // ponta clara
     r.beam(mid, butt, 0.026f, cueCol);                        // cabo no material
-    r.sphere(tip, 0.020f, {0.25f, 0.45f, 0.85f});             // sola azul
+    {
+      const bv::ShopItem* chalk = game.prog.equippedItem(bv::kCatChalk);
+      Color tipCol = chalk ? Color{chalk->color.r, chalk->color.g, chalk->color.b}
+                           : Color{0.25f, 0.45f, 0.85f};
+      r.sphere(tip, 0.020f, tipCol);  // ponteira na cor do giz equipado
+    }
     // Barra de forca e efeito
     Vec3 base = physToWorld(cue.x, cue.z, kTableY + 0.16f);
     r.box(base, {0.34f, 0.028f, 0.012f}, {0.10f, 0.11f, 0.14f});
@@ -901,33 +1020,90 @@ struct App {
   }
 
   template <typename WFn>
-  void drawCollection(Renderer& r, WFn W) {
-    r.text("COLECAO DE TACOS", W(0, 1.80f, kMenuZ + 0.03f), 0.07f,
-           {0.98f, 0.85f, 0.35f});
-    for (int i = 0; i < bv::kCueMaterialCount; i++) {
-      float y = 1.62f - i * 0.155f;
-      const auto& m = bv::kCueMaterials[i];
-      bool unlocked = i <= game.prog.unlocked;
-      bool equipped = i == game.prog.equipped;
-      r.box(W(0, y, kMenuZ), {1.85f, 0.14f, 0.035f},
-            equipped ? Color{0.16f, 0.45f, 0.28f} : Color{0.10f, 0.14f, 0.20f});
-      bv::RGB c = m.color;
-      r.beam(W(-0.82f, y, kMenuZ + 0.04f), W(-0.45f, y, kMenuZ + 0.04f), 0.022f,
-             {c.r, c.g, c.b});
-      char buf[160];
-      if (unlocked)
-        snprintf(buf, sizeof(buf), "%s%s  FOR %d PRE %d EFE %d", m.name,
-                 equipped ? " (EQUIPADO)" : "", (int)(m.power * 100),
-                 (int)(m.precision * 100), (int)(m.spin * 100));
-      else
-        snprintf(buf, sizeof(buf), "%s  %d MOEDAS  FOR %d PRE %d EFE %d", m.name,
-                 m.cost, (int)(m.power * 100), (int)(m.precision * 100),
-                 (int)(m.spin * 100));
-      r.text(buf, W(0.18f, y, kMenuZ + 0.03f), 0.042f,
-             unlocked ? Color{0.94f, 0.95f, 0.97f} : Color{0.62f, 0.66f, 0.72f});
+  void drawShop(Renderer& r, WFn W) {
+    char title[96];
+    snprintf(title, sizeof(title), "LOJA   SALDO %d MOEDAS", game.prog.coins);
+    r.text(title, W(0, 1.80f, kMenuZ + 0.03f), 0.062f, {0.98f, 0.85f, 0.35f});
+    // Abas de categoria
+    for (int c = 0; c < bv::kCatCount; c++) {
+      bool active = c == shopCategory;
+      bool hover = hoverShopTab == c;
+      r.box(W(shopTabX(c), kShopTabY, kMenuZ), {0.36f, 0.11f, 0.035f},
+            active ? Color{0.16f, 0.45f, 0.28f}
+                   : hover ? Color{0.18f, 0.26f, 0.38f}
+                           : Color{0.10f, 0.14f, 0.20f});
+      r.text(bv::shopCategoryName(c), W(shopTabX(c), kShopTabY, kMenuZ + 0.03f),
+             0.042f, active ? Color{1.0f, 0.95f, 0.70f}
+                            : Color{0.92f, 0.94f, 0.96f});
     }
-    r.text("MOEDAS SO JOGANDO. B VOLTA AO MENU", W(0, 0.28f, kMenuZ + 0.03f),
-           0.038f, {0.70f, 0.76f, 0.84f});
+    // Itens da aba: nome/preco/estado + raridade/atributos, amostra visual.
+    auto items = bv::shopItemsInCategory(shopCategory);
+    for (size_t i = 0; i < items.size(); i++) {
+      const bv::ShopItem& it = *items[i];
+      float y = shopRowY((int)i);
+      bool owned = game.prog.owns(it.id);
+      const bv::ShopItem* eq = game.prog.equippedItem(it.category);
+      bool equipped = eq && std::string(eq->id) == it.id;
+      bool confirming = shopConfirmId == it.id;
+      bool locked = it.category == bv::kCatCue &&
+                    it.variant > game.prog.unlocked + 1;
+      bool afford = game.prog.coins >= it.price;
+      Color rowCol = confirming ? Color{0.55f, 0.36f, 0.08f}
+                     : equipped ? Color{0.16f, 0.45f, 0.28f}
+                     : hoverShopItem == (int)i ? Color{0.18f, 0.26f, 0.38f}
+                                               : Color{0.10f, 0.14f, 0.20f};
+      r.box(W(0, y, kMenuZ), {1.90f, 0.125f, 0.035f}, rowCol);
+      // Amostra visual do item
+      Color c1{it.color.r, it.color.g, it.color.b};
+      Color c2{it.color2.r, it.color2.g, it.color2.b};
+      if (it.category == bv::kCatCue) {
+        r.beam(W(-0.88f, y, kMenuZ + 0.04f), W(-0.58f, y, kMenuZ + 0.04f),
+               0.024f, c1);
+      } else if (it.category == bv::kCatChalk) {
+        r.box(W(-0.73f, y, kMenuZ + 0.04f), {0.09f, 0.07f, 0.03f}, c1);
+        r.box(W(-0.73f, y + 0.04f, kMenuZ + 0.04f), {0.07f, 0.015f, 0.03f}, c2);
+      } else if (it.category == bv::kCatFelt) {
+        r.box(W(-0.73f, y, kMenuZ + 0.04f), {0.26f, 0.09f, 0.03f}, c2);
+        r.box(W(-0.73f, y, kMenuZ + 0.055f), {0.20f, 0.06f, 0.03f}, c1);
+      } else if (it.category == bv::kCatBalls) {
+        r.sphere(W(-0.80f, y, kMenuZ + 0.05f), 0.085f, c1);
+        r.sphere(W(-0.66f, y, kMenuZ + 0.05f), 0.085f, c2);
+      } else {  // efeitos: tres faixas de particulas
+        for (int k = 0; k < 3; k++)
+          r.box(W(-0.84f + k * 0.11f, y + (k % 2 ? 0.025f : -0.025f),
+                  kMenuZ + 0.04f),
+                {0.045f, 0.045f, 0.03f}, k % 2 ? c2 : c1, k * 0.6f);
+      }
+      std::string state;
+      if (confirming) state = "CLIQUE DE NOVO P/ CONFIRMAR";
+      else if (equipped) state = "EQUIPADO";
+      else if (owned) state = "POSSUO - CLIQUE P/ EQUIPAR";
+      else if (locked) state = std::to_string(it.price) + " MOEDAS - BLOQUEADO";
+      else if (!afford)
+        state = std::to_string(it.price) + " MOEDAS - FALTAM " +
+                std::to_string(it.price - game.prog.coins);
+      else state = std::to_string(it.price) + " MOEDAS";
+      std::string line1 = std::string(it.name) + "   " + state;
+      std::string line2;
+      if (it.category == bv::kCatCue) {
+        const auto& m = bv::kCueMaterials[it.variant];
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s  FOR %d PRE %d EFE %d",
+                 bv::rarityName(it.rarity), (int)(m.power * 100),
+                 (int)(m.precision * 100), (int)(m.spin * 100));
+        line2 = buf;
+      } else {
+        line2 = std::string(bv::rarityName(it.rarity)) + "  " + it.desc;
+      }
+      Color textCol = owned || afford ? Color{0.94f, 0.95f, 0.97f}
+                                      : Color{0.62f, 0.66f, 0.72f};
+      if (confirming) textCol = {1.0f, 0.92f, 0.60f};
+      r.text(line1, W(0.16f, y + 0.028f, kMenuZ + 0.03f), 0.040f, textCol);
+      r.text(line2, W(0.16f, y - 0.030f, kMenuZ + 0.03f), 0.034f,
+             {0.72f, 0.78f, 0.86f});
+    }
+    r.text("MOEDAS SO JOGANDO. SEM DINHEIRO REAL. B VOLTA",
+           W(0, 0.30f, kMenuZ + 0.03f), 0.036f, {0.70f, 0.76f, 0.84f});
   }
 };
 
@@ -1071,7 +1247,7 @@ struct XrApp {
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(ici.applicationInfo.applicationName, "Bilhar VR",
                  XR_MAX_APPLICATION_NAME_SIZE - 1);
-    ici.applicationInfo.applicationVersion = 1;
+    ici.applicationInfo.applicationVersion = 2;
     std::strncpy(ici.applicationInfo.engineName, "OpenXR nativo",
                  XR_MAX_ENGINE_NAME_SIZE - 1);
     ici.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);

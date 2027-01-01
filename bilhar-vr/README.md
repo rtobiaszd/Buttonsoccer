@@ -28,7 +28,8 @@ No menu dentro do VR, aponte o controle e aperte o gatilho:
 5. **Criar sala / Entrar na sala** — dois jogadores, cada um no seu
    Quest, na mesma rede Wi-Fi. O **tipo da sala** (sinuca, pool,
    carambola ou treino) é escolhido no menu antes de criar.
-6. **Coleção de tacos** — progressão de materiais (abaixo).
+6. **Loja** — tacos, giz, feltros, bolas e efeitos com moedas ganhas
+   jogando (abaixo).
 7. **Modo VR / realidade mista** — alterna entre sala virtual e a mesa
    sobre o ambiente real (passthrough do Quest 3, se disponível).
 
@@ -62,17 +63,60 @@ impactos, proporcional à força.
 - **Grip ou botão A/X**: reinicia a partida.
 - **Botão B/Y**: volta ao menu e desconecta.
 
-### Coleção de tacos e moedas
+### Loja interna e moedas
 
-Você começa com taco de **plástico** e desbloqueia, juntando moedas
-jogando (encaçapar, ponto de carambola, vitória, partida completa):
-**madeira → bronze → prata → ouro → platina → diamante → titânio**.
-Cada material melhora força, precisão e efeito de forma equilibrada
-(titânio taca ~13% mais forte que plástico) e muda o visual do cabo.
-Moedas, desbloqueios e taco equipado ficam salvos no aparelho.
-**Sem compra com dinheiro real e sem anúncios** — a ideia futura de
-vender itens fica para depois, com carteira compartilhada entre os
-jogos do repositório.
+No menu, **LOJA** abre a loja com abas por categoria (aponte o raio e
+aperte o gatilho): **TACOS, GIZ, FELTROS, BOLAS, EFEITOS**. A tela
+mostra o saldo, preço, raridade, atributos e estado de cada item
+(equipado / possuo / preço / faltam moedas / bloqueado). Comprar pede
+**confirmação em dois cliques**: o primeiro arma a compra, o segundo
+no mesmo item confirma e equipa; **B cancela** a confirmação (sem
+confirmação armada, B volta ao menu). Item já possuído equipa com um
+clique. Tudo fica salvo no aparelho (saldo, inventário e equipado por
+categoria), compatível com o save anterior de moedas/tacos.
+
+**Moedas só jogando: sem dinheiro real, sem anúncios e sem caixa
+surpresa/aleatória** — cada item é comprado direto pelo preço exibido.
+No futuro, a ideia é vender pacotes de moedas consumíveis pela loja da
+plataforma (ex.: `coins_500`); o ponto de integração está documentado
+em `shop.hpp`, **desligado** — hoje nada cobra nada. A carteira é
+pensada para ser compartilhada com o futebol de botão (mesma escada de
+materiais e preços conceituais).
+
+#### Catálogo (preços em moedas)
+
+| Categoria | Itens |
+|---|---|
+| **Tacos** (força/precisão/efeito sobem; compra em ordem) | Plástico 0 · Madeira 150 · Bronze 400 · Prata 900 · Ouro 1.800 · Platina 3.500 · Diamante 6.500 · Titânio 11.000 |
+| **Giz** (cor da ponteira e do bloco na mesa + bônus de efeito) | Azul Clássico 0 (+0%) · Verde 200 (+1%) · Vermelho 600 (+2%) · Dourado 1.500 (+3%) · Diamante 4.000 (+5%) |
+| **Feltros/mesas** (feltro e moldura mudam de verdade) | Verde Clássico 0 · Azul Pro 600 · Vermelho 1.200 · Preto Ouro 3.000 |
+| **Bolas** (acabamento visual) | Clássicas 0 · Pérola 900 · Neon 2.000 · Ouro 5.000 |
+| **Efeitos de encaçapar** (partículas) | Confete Clássico 0 · Brilho Dourado 700 · Fogos 1.800 · Aurora 4.000 |
+
+Detalhes: com o feltro **Verde Clássico** equipado, o pool 8-ball
+mantém o feltro azul que é a identidade do modo; equipar qualquer
+outro feltro vale para todos os modos. O bônus do giz é pequeno de
+propósito (teto +5% de efeito) e o titânio taca ~13% mais forte que o
+plástico — progressão sem quebrar o equilíbrio. Raridades exibidas:
+comum, incomum, raro, épico e lendário.
+
+#### Economia (recompensas)
+
+| Feito | Moedas |
+|---|---|
+| Bola encaçapada (na sua tacada) | +10 por bola |
+| Feito: 2+ bolas na mesma tacada | +20 extra |
+| Ponto de carambola 3 tabelas | +20 |
+| Partida completa | +50 |
+| Vitória / empate | +100 / +40 (além da partida) |
+
+Uma vitória típica (8 bolas encaçapadas) rende ~230 moedas: madeira
+(150) e giz verde (200) saem em 1–2 partidas, o feltro azul (600) em
+~3, e os itens de topo (bolas de ouro 5.000, titânio 11.000) são metas
+de longo prazo (~22 e ~48 vitórias). Treino livre rende só por bola
+encaçapada. Moedas creditam pela tacada do jogador local (solo, vs IA
+e host); quem entra como convidado ainda não credita moedas na partida
+em rede (a física é do host) — limite conhecido.
 
 ## Como instalar no Quest (sideload)
 
@@ -108,13 +152,17 @@ g++ -std=c++17 -I app/src/main/cpp tests/bilhar_test.cpp -o /tmp/bilhar_test
 ## Estrutura
 
 - `app/src/main/cpp/bilhar.hpp` — física das bolas, regras dos 4 modos,
-  IA e progressão de tacos (puro, testável no host).
+  IA e materiais de taco (puro, testável no host).
+- `app/src/main/cpp/shop.hpp` — catálogo da loja, carteira/inventário,
+  compra validada, economia, save compatível e o ponto de integração
+  futuro de pacotes de moedas (desligado).
 - `app/src/main/cpp/main.cpp` — jogo, cena, entrada e casca OpenXR.
 - `app/src/main/cpp/render.hpp` / `net.hpp` — renderização e rede local
   reaproveitados do futebol de botão (porta UDP própria, 47778).
-- `tests/bilhar_test.cpp` — testes de física/regras/progressão.
+- `tests/bilhar_test.cpp` — testes de física/regras/loja/economia/save.
 - `tools/build-apk.sh` — build do APK sem Gradle.
 
-Package `com.rtzd.bilhar.vr`, versão 0.1.0. Ainda não testado num
+Package `com.rtzd.bilhar.vr`, versão 0.2.0 (versionCode 2), com a
+loja interna. Ainda não testado num
 headset de verdade: altura da mesa, sensação da tacada, zoom,
 passthrough e descoberta na rede aguardam o teste nos dois Quest.

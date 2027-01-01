@@ -70,8 +70,8 @@ controles.
   diamante (6.500) e titânio (11.000) com moedas ganhas jogando — gol 10,
   vitória 50, empate 20, partida completa 30, não sofrer gol 25, três gols
   30. Sem compra com dinheiro real e sem anúncios. Cada material tem
-  atributos (força, precisão, deslize, defesa e efeito) visíveis na tela
-  **Coleção de botões** do menu, onde você desbloqueia e equipa; o visual dos
+  atributos (força, precisão, deslize, defesa e efeito) visíveis na aba
+  **Botões** da **Loja** do menu, onde você compra e equipa; o visual dos
   botões muda com o material. Moedas e desbloqueios ficam salvos no aparelho.
   Equilíbrio: o efeito máximo é pequeno (titânio chuta ~15% mais forte que
   plástico); contra a IA ela usa o mesmo material que você, e no modo dois
@@ -84,6 +84,46 @@ controles.
   digitado por letras no VR, salvo no aparelho e aplicado aos botões. No modo
   dois jogadores o time de cada um aparece para o outro. A arquitetura aceita
   pacotes licenciados no futuro, se um dia houver licença.
+
+### Loja interna (v0.5.0) — só moedas ganhas jogando
+
+No menu **Loja** você gasta as moedas ganhas jogando. **Não há dinheiro
+real, anúncios nem caixa surpresa**: todo item é determinístico — você vê o
+item exato, o preço e os atributos antes de comprar, e a compra exige
+confirmação (primeiro clique arma **"CONFIRMAR COMPRA?"**, o segundo clique
+no mesmo item confirma; **B/Y** cancela, ou volta ao menu). Item que você já
+tem mostra **POSSUI – EQUIPAR**; o equipado mostra **EQUIPADO**; se faltar
+moeda, a loja avisa quantas faltam. Saldo, itens e equipados ficam salvos no
+aparelho, e o progresso antigo (moedas, materiais, seu time) é mantido.
+
+**Como ganhar moedas** (economia atual, sem atalhos pagos):
+
+| Ação | Moedas |
+|---|---:|
+| Gol seu | 10 |
+| Vitória | 50 |
+| Empate | 20 |
+| Partida completa | 30 |
+| Não sofrer gol | 25 |
+| Três gols na partida (hat-trick) | 30 |
+
+**Catálogo** (preços em moedas; raridade comum/rara/épica/lendária só indica
+o prestígio do item, sem efeito escondido):
+
+| Categoria | Itens (preço) | Efeito |
+|---|---|---|
+| **Botões** | Plástico 0, Madeira 150, Bronze 400, Prata 900, Ouro 1.800, Platina 3.500, Diamante 6.500, Titânio 11.000 | Atributos de força/precisão/deslize/defesa/efeito (desbloqueio sequencial, como antes) |
+| **Palhetas** | Clássica 0, Flex 250, Carbono 800, Dourada 2.000, Titânio 5.000 | Bônus pequeno: Flex precisão +1%; Carbono força +1% e precisão +1%; Dourada força +1% e precisão +2%; Titânio força +2% e precisão +2% (total máximo +4%). A palheta aparece atrás do botão na mira, com cor/tamanho por modelo. Contra a IA o bônus é seu; no modo dois jogadores cada um usa a sua palheta (diferença máxima de 4%) |
+| **Mesas/campos** | Campo Clássico 0, Listrado Pro 600, Madeira Nobre 1.200, Campo Noturno 2.500, Mesa Ouro 6.000 | Visual da mesa muda de verdade: grama, madeira, alambrado e linhas (o noturno tem linhas brilhantes; a de ouro é dourada). Cada jogador vê a mesa que equipou |
+| **Caixas colecionáveis** | Sem Caixa 0, Caixa Bairro 300, Caixa Estádio 1.000, Caixa Lenda 3.000 | Acabamento/borda dos **seus** botões (borda colorida; prata com rebites; ouro com aro violeta e gema). É visual e determinístico: comprar entrega exatamente esse acabamento, **sem sorteio nem conteúdo aleatório** |
+| **Efeitos de gol** | Confete Clássico 0, Chuva Dourada 700, Fogos 1.800, Aurora 4.000 | Partículas do **seu** gol mudam de cor e comportamento (chuva dourada caindo, explosões de fogos, luzes de aurora flutuando) |
+
+O código da loja (`app/src/main/cpp/shop.hpp`) já deixa documentado o ponto
+de integração de uma eventual monetização futura (pacotes de moedas
+consumíveis e itens com ids estáveis), mas **nenhuma cobrança está ativa**:
+não há SDK de pagamento, permissão de billing nem caminho para creditar
+moedas sem jogar. Ativar isso um dia exige nova decisão e revisão das regras
+da loja da plataforma.
 
 ## Instalar no Quest (modo desenvolvedor / sideload)
 
@@ -154,6 +194,10 @@ g++ -std=c++17 -O2 -I app/src/main/cpp tests/physics_test.cpp -o /tmp/fbtest && 
   de jogo e multiplayer local.
 - `app/src/main/cpp/physics.hpp` — física 2D (porte fiel do `physics.js`
   do protótipo WebXR, mesmos parâmetros).
+- `app/src/main/cpp/shop.hpp` — loja interna: catálogo (botões, palhetas,
+  mesas, caixas visuais, efeitos), carteira/inventário, compra validada e
+  persistência compatível com o save antigo; ponto de IAP futuro apenas
+  documentado, sem cobrança ativa.
 - `app/src/main/cpp/render.hpp` — renderização OpenGL ES 3 mínima e texto.
 - `app/src/main/cpp/net.hpp` — UDP local: descoberta e sincronização.
 - `app/src/main/AndroidManifest.xml` — manifesto VR do Quest (OpenXR,
@@ -161,7 +205,8 @@ g++ -std=c++17 -O2 -I app/src/main/cpp tests/physics_test.cpp -o /tmp/fbtest && 
 - `third_party/openxr/` — headers e loader OpenXR oficiais do Khronos
   (Apache-2.0/MIT, ver `LICENSE-openxr-loader.txt`), versão 1.1.54.
 - `tools/build-apk.sh` — build completo do APK.
-- `tests/physics_test.cpp` — testes da física no host.
+- `tests/physics_test.cpp` — testes no host: física, progressão, times e
+  loja (catálogo/preços, compra, saldo insuficiente, equipar, persistência).
 
 ## Suporte e privacidade
 

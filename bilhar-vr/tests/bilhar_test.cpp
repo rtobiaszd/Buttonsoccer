@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include "bilhar.hpp"
+#include "shop.hpp"
 
 using namespace bv;
 
@@ -172,6 +173,140 @@ int main() {
     fails += check(p.powerScale() > 1.0f && p.aimErrorScale() < 1.15f,
                    "atributos melhoram com material");
     fails += check(!p.equip(5) && p.equip(0), "equipar so desbloqueado");
+  }
+
+
+  // 11. Loja: catalogo completo, ids unicos/estaveis e precos pedidos
+  {
+    auto& cat = shopCatalog();
+    fails += check(cat.size() == 25, "loja: 25 itens (8 tacos+5 giz+4 feltros+4 bolas+4 efeitos)");
+    bool unique = true;
+    for (size_t i = 0; i < cat.size(); i++)
+      for (size_t j = i + 1; j < cat.size(); j++)
+        if (std::string(cat[i].id) == cat[j].id) unique = false;
+    fails += check(unique, "loja: ids unicos");
+    auto price = [&](const char* id) {
+      const ShopItem* it = shopItemById(id);
+      return it ? it->price : -1;
+    };
+    fails += check(price("chalk_azul_classico") == 0 && price("chalk_verde") == 200 &&
+                   price("chalk_vermelho") == 600 && price("chalk_dourado") == 1500 &&
+                   price("chalk_diamante") == 4000, "loja: precos do giz");
+    fails += check(price("felt_verde_classico") == 0 && price("felt_azul_pro") == 600 &&
+                   price("felt_vermelho") == 1200 && price("felt_preto_ouro") == 3000,
+                   "loja: precos dos feltros");
+    fails += check(price("balls_classicas") == 0 && price("balls_perola") == 900 &&
+                   price("balls_neon") == 2000 && price("balls_ouro") == 5000,
+                   "loja: precos das bolas");
+    fails += check(price("fx_confete_classico") == 0 && price("fx_brilho_dourado") == 700 &&
+                   price("fx_fogos") == 1800 && price("fx_aurora") == 4000,
+                   "loja: precos dos efeitos");
+    fails += check(price("cue_plastico") == 0 && price("cue_madeira") == 150 &&
+                   price("cue_titanio") == 11000, "loja: tacos mantem custos");
+    bool cats = shopItemsInCategory(kCatCue).size() == 8 &&
+                shopItemsInCategory(kCatChalk).size() == 5 &&
+                shopItemsInCategory(kCatFelt).size() == 4 &&
+                shopItemsInCategory(kCatBalls).size() == 4 &&
+                shopItemsInCategory(kCatFx).size() == 4;
+    fails += check(cats, "loja: itens por categoria");
+    bool fields = true;
+    for (auto& it : cat)
+      if (!it.id[0] || !it.name[0] || !it.desc[0] || it.price < 0 ||
+          it.rarity < kCommon || it.rarity > kLegendary)
+        fields = false;
+    fails += check(fields, "loja: id/categoria/nome/preco/desc/raridade presentes");
+  }
+
+  // 12. Carteira: padroes, compra validada, equipar por categoria
+  {
+    Wallet w;
+    fails += check(w.coins == 0 && w.owns("cue_plastico") && w.owns("chalk_azul_classico") &&
+                   w.owns("felt_verde_classico") && w.owns("balls_classicas") &&
+                   w.owns("fx_confete_classico"), "carteira: itens iniciais possuidos");
+    fails += check(w.equippedVariant(kCatCue) == 0 && w.equippedVariant(kCatFx) == 0 &&
+                   w.chalkSpinBonus() == 0.0f, "carteira: equipados padrao");
+    fails += check(w.buy("chalk_verde") == kInsufficientCoins && w.coins == 0 &&
+                   !w.owns("chalk_verde"), "compra: saldo insuficiente nao debita");
+    fails += check(w.buy("nao_existe") == kUnknownItem, "compra: item desconhecido");
+    fails += check(w.buy("cue_ouro") == kLockedPrerequisite,
+                   "compra: taco fora da escada bloqueado");
+    w.award(1000);
+    fails += check(w.buy("chalk_verde") == kBought && w.coins == 800 &&
+                   w.owns("chalk_verde") && w.equippedVariant(kCatChalk) == 1,
+                   "compra: giz verde debita e equipa");
+    fails += check(w.buy("chalk_verde") == kAlreadyOwned && w.coins == 800,
+                   "compra: ja possuido nao debita de novo");
+    fails += check(w.equip("chalk_azul_classico") && w.equippedVariant(kCatChalk) == 0 &&
+                   w.equip("chalk_verde") && !w.equip("chalk_diamante"),
+                   "equipar: so item possuido");
+    fails += check(w.buy("cue_madeira") == kBought && w.unlocked == 1 &&
+                   w.equipped == 1 && w.coins == 650,
+                   "compra: taco de madeira avanca a escada");
+    fails += check(w.equip("cue_plastico") && w.equipped == 0 &&
+                   w.powerScale() == 1.0f, "equipar: voltar ao plastico");
+    fails += check(w.buy("felt_azul_pro") == kBought && w.coins == 50 &&
+                   w.equippedVariant(kCatFelt) == 1, "compra: feltro azul pro");
+    // Bonus de giz com teto de +5%
+    Wallet w2; w2.award(10000);
+    w2.buy("chalk_diamante");
+    fails += check(std::fabs(w2.chalkSpinBonus() - 0.05f) < 1e-6f,
+                   "giz diamante: bonus de efeito +5% (teto)");
+  }
+
+  // 13. Persistencia: roundtrip, save antigo e leitura tolerante
+  {
+    Wallet w; w.award(5000);
+    w.buy("cue_madeira"); w.buy("chalk_vermelho"); w.buy("balls_neon");
+    w.buy("fx_fogos"); w.equip("chalk_azul_classico");
+    std::string saved = w.serialize();
+    Wallet r; r.deserialize(saved);
+    fails += check(r.coins == w.coins && r.unlocked == 1 && r.equipped == 1 &&
+                   r.owns("balls_neon") && r.owns("fx_fogos") &&
+                   r.equippedVariant(kCatBalls) == 2 &&
+                   r.equippedVariant(kCatChalk) == 0,
+                   "save: roundtrip da loja");
+    // Save antigo (so a 1a linha): moedas/tacos continuam.
+    Wallet old; old.deserialize("1234 3 2\n");
+    fails += check(old.coins == 1234 && old.unlocked == 3 && old.equipped == 2 &&
+                   old.owns("cue_prata") && old.owns("chalk_azul_classico") &&
+                   old.equippedVariant(kCatFelt) == 0,
+                   "save antigo: moedas e tacos preservados");
+    // Campos desconhecidos/corrompidos nao quebram nem inventam itens.
+    Wallet tol;
+    tol.deserialize("500 1 1\nowned item_futuro_x\nequip 9 chalk_verde\nlixo\n"
+                    "equip 1 chalk_diamante\nowned chalk_verde\nequip 1 chalk_verde\n");
+    fails += check(tol.coins == 500 && tol.owns("chalk_verde") &&
+                   !tol.owns("item_futuro_x") &&
+                   tol.equippedVariant(kCatChalk) == 1,
+                   "save: leitura tolerante a campos novos/desconhecidos");
+    Wallet empty; empty.deserialize("");
+    fails += check(empty.coins == 0 && empty.owns("cue_plastico"),
+                   "save vazio: padroes");
+  }
+
+  // 14. Economia e visuais puros
+  {
+    fails += check(shotReward(1, false) == 10 && shotReward(2, false) == 40 &&
+                   shotReward(0, true) == 20 && shotReward(0, false) == 0,
+                   "economia: encaçapar/dupla/carambola");
+    fails += check(matchReward(true, false) == 150 &&
+                   matchReward(false, true) == 90 &&
+                   matchReward(false, false) == 50,
+                   "economia: partida/vitoria/empate");
+    // Vitoria tipica (8 bolas) compra o giz verde; feltro azul em ~3.
+    int typicalWin = 8 * kRewardPocket + matchReward(true, false);
+    fails += check(typicalWin == 230 && typicalWin >= 200 && typicalWin * 3 >= 600,
+                   "economia: ritmo coerente com os precos");
+    RGB base{0.85f, 0.10f, 0.12f};
+    RGB pearl = ballFinishColor(base, 1);
+    RGB neon = ballFinishColor(base, 2);
+    RGB gold = ballFinishColor(base, 3);
+    fails += check(pearl.r > base.r && pearl.g > base.g, "bolas perola: clareia");
+    fails += check(std::fabs(neon.r - 1.0f) < 1e-6f, "bolas neon: satura");
+    fails += check(gold.g > base.g && gold.b > base.b, "bolas ouro: doura");
+    fails += check(ballFinishColor(base, 0).r == base.r, "bolas classicas: iguais");
+    fails += check(!kIapEnabled && std::string(kFutureCoinPacks[0].productId) == "coins_500",
+                   "IAP futuro documentado e desligado");
   }
 
   std::printf("%s: %d testes passaram, %d falhas\n", fails ? "FALHA" : "OK", passed, fails);

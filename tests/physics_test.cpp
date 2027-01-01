@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <string>
 #include "physics.hpp"
+#include "shop.hpp"
 
 using namespace fb;
 
@@ -171,6 +172,115 @@ int main() {
     assert(sanitizeTeamName("") == "MEU TIME");
     assert(sanitizeTeamName("ABCDEFGHIJKLMNOP") == "ABCDEFGHIJKLMN");
   }
-  std::printf("OK: 14 testes de fisica/progressao/times (C++) passaram\n");
+  {  // 15. Loja: catalogo completo, ids unicos/estaveis e precos do desenho
+    using namespace fb::shop;
+    assert((int)catalog().size() == 26);  // 8 botoes+5 palhetas+5 mesas+4 caixas+4 efeitos
+    for (size_t i = 0; i < catalog().size(); i++) {
+      assert(!catalog()[i].id.empty() && catalog()[i].price >= 0);
+      assert(catalog()[i].rarity >= kCommon && catalog()[i].rarity <= kLegendary);
+      for (size_t j = i + 1; j < catalog().size(); j++)
+        assert(catalog()[i].id != catalog()[j].id);
+    }
+    // Botoes integrados: mesmos custos/atributos da progressao existente
+    auto buttons = itemsInCategory(kButtons);
+    assert(buttons.size() == 8);
+    const int costs[8] = {0, 150, 400, 900, 1800, 3500, 6500, 11000};
+    for (int i = 0; i < 8; i++) {
+      assert(buttons[i]->price == costs[i] && buttons[i]->price == kMaterials[i].cost);
+      assert(buttons[i]->variant == i);
+    }
+    auto priceOf = [](const char* id) {
+      const Item* item = findItem(id);
+      assert(item != nullptr);
+      return item->price;
+    };
+    assert(priceOf("palheta_classica") == 0 && priceOf("palheta_flex") == 250);
+    assert(priceOf("palheta_carbono") == 800 && priceOf("palheta_dourada") == 2000);
+    assert(priceOf("palheta_titanio") == 5000);
+    assert(priceOf("campo_classico") == 0 && priceOf("campo_listrado_pro") == 600);
+    assert(priceOf("mesa_madeira_nobre") == 1200 && priceOf("campo_noturno") == 2500);
+    assert(priceOf("mesa_ouro") == 6000);
+    assert(priceOf("caixa_bairro") == 300 && priceOf("caixa_estadio") == 1000);
+    assert(priceOf("caixa_lenda") == 3000);
+    assert(priceOf("efeito_confete_classico") == 0);
+    assert(priceOf("efeito_chuva_dourada") == 700 && priceOf("efeito_fogos") == 1800);
+    assert(priceOf("efeito_aurora") == 4000);
+    // Palhetas: bonus crescente, total maximo +4%
+    int prevTotal = -1;
+    for (const Item* item : itemsInCategory(kPaddles)) {
+      int total = item->powerPct + item->precisionPct;
+      assert(total > prevTotal && total <= 4);
+      prevTotal = total;
+    }
+    // Recompensas da economia inalteradas
+    assert(kCoinsGoal == 10 && kCoinsWin == 50 && kCoinsDraw == 20);
+    assert(kCoinsComplete == 30 && kCoinsCleanSheet == 25 && kCoinsHatTrick == 30);
+  }
+  {  // 16. Loja: compra, saldo insuficiente, ja possui, pre-requisito, equipar
+    using namespace fb::shop;
+    Wallet w;
+    assert(w.coins == 0);
+    for (int c = 0; c < kCategoryCount; c++) {  // padroes gratis equipados
+      assert(w.equippedItem(c) != nullptr && w.equippedItem(c)->price == 0);
+      assert(w.owns(w.equippedItem(c)->id));
+    }
+    assert(w.buy("palheta_flex") == kInsufficientCoins && w.coins == 0);
+    assert(w.buy("item_que_nao_existe") == kUnknownItem);
+    assert(w.buy("botao_bronze") == kLockedPrerequisite);  // sequencial
+    w.earn(1000);
+    assert(w.buy("palheta_flex") == kBought && w.coins == 750);
+    assert(w.owns("palheta_flex") && !w.isEquipped("palheta_flex"));  // UI equipa
+    assert(w.buy("palheta_flex") == kAlreadyOwned && w.coins == 750);
+    assert(w.equip("palheta_flex") && w.equippedVariant(kPaddles) == 1);
+    assert(!w.equip("palheta_titanio"));  // nao possui
+    assert(w.buy("botao_madeira") == kBought && w.coins == 600);
+    assert(w.buy("botao_bronze") == kBought && w.coins == 200);
+    assert(w.equip("botao_bronze") && w.equippedVariant(kButtons) == 2);
+    assert(w.equip("botao_plastico") && w.equippedVariant(kButtons) == 0);
+    w.earn(-50);  // ganho negativo e ignorado
+    assert(w.coins == 200);
+  }
+  {  // 17. Loja: persistencia da linha SHOP1 e tolerancia a save antigo
+    using namespace fb::shop;
+    Wallet w;
+    w.earn(5000);
+    assert(w.buy("mesa_madeira_nobre") == kBought);
+    assert(w.buy("caixa_estadio") == kBought);
+    assert(w.buy("efeito_fogos") == kBought);
+    w.equip("mesa_madeira_nobre"); w.equip("caixa_estadio"); w.equip("efeito_fogos");
+    std::string line = w.toSaveLine();
+    Wallet restored;
+    assert(restored.fromSaveLine(line));
+    assert(restored.owns("mesa_madeira_nobre") && restored.owns("caixa_estadio"));
+    assert(restored.equippedVariant(kTables) == 2);
+    assert(restored.equippedVariant(kBoxes) == 2);
+    assert(restored.equippedVariant(kEffects) == 2);
+    // Save antigo (sem linha da loja): nao quebra, padroes valem
+    Wallet old;
+    assert(!old.fromSaveLine(""));
+    assert(!old.fromSaveLine("123 2 1"));
+    assert(old.equippedVariant(kTables) == 0 && old.owns("campo_classico"));
+    // Linha com ids desconhecidos/malformados: ignora e mantem o valido
+    Wallet tolerant;
+    assert(tolerant.fromSaveLine(
+        "SHOP1 owned=lixo,mesa_ouro,, equipped=botao_plastico,xxx,mesa_ouro"));
+    assert(tolerant.owns("mesa_ouro") && tolerant.equippedVariant(kTables) == 4);
+    assert(tolerant.equippedVariant(kPaddles) == 0);  // invalido -> padrao
+  }
+  {  // 18. Palheta afeta o peteleco no maximo ~+4%; IAP futuro so documentado
+    Body a, b;
+    float va = flick(a, 0, -1, 0.8f, 0);
+    float vb = flick(b, 0, -1, 0.8f, 0, 0.02f, 0.02f);  // palheta titanio
+    assert(vb > va && vb < va * 1.045f);
+    bool sawCoins500 = false;
+    for (const auto& product : fb::shop::kFutureIapProducts)
+      if (std::string(product.id) == "coins_500") {
+        sawCoins500 = true;
+        assert(product.coins == 500);
+        assert(std::string(product.kind) == "consumivel");
+      }
+    assert(sawCoins500);
+  }
+  std::printf("OK: 18 testes de fisica/progressao/times/loja (C++) passaram\n");
   return 0;
 }

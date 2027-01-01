@@ -24,6 +24,7 @@
 
 #include "net.hpp"
 #include "physics.hpp"
+#include "shop.hpp"
 #include "render.hpp"
 
 namespace {
@@ -36,7 +37,7 @@ double nowSec() {
   return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
 }
 
-enum Mode { kMenu, kVsAi, kHostWait, kHostPlay, kGuestSearch, kGuestPlay, kCollection, kTeamSelect };
+enum Mode { kMenu, kVsAi, kHostWait, kHostPlay, kGuestSearch, kGuestPlay, kShop, kTeamSelect };
 enum Phase { kAim = 0, kMoving = 1, kGoalPause = 2, kAiWait = 3, kHalfBreak = 4, kFullTime = 5 };
 
 struct Ray { Vec3 origin; Vec3 dir; bool valid = false; };
@@ -64,7 +65,7 @@ struct Game {
   float goalAnim = 0;       // 1 -> 0 apos o gol
   int goalSide = 0;         // time que sofreu (rede que balanca)
   float scorePulse = 0;
-  struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size; Color color; };
+  struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size; Color color; float grav = 1.0f; };
   struct RingFx { float x, z, age, strength; };
   std::vector<Particle> particles;
   std::vector<RingFx> rings;
@@ -73,8 +74,36 @@ struct Game {
   std::mt19937 rng{std::random_device{}()};
   // Progressao local (moedas, desbloqueios, material equipado)
   fb::Progression prog;
+  // Loja: carteira/inventario (moedas espelhadas em prog.coins p/ save antigo)
+  fb::shop::Wallet wallet;
   std::string savePath;
   int guestMaterial = 0;   // material do outro jogador (multiplayer)
+  int guestPalheta = 0;    // palheta do outro jogador (bonus, multiplayer)
+  int palhetaTier() const { return wallet.equippedVariant(fb::shop::kPaddles); }
+  int tableTier() const { return wallet.equippedVariant(fb::shop::kTables); }
+  int boxTier() const { return wallet.equippedVariant(fb::shop::kBoxes); }
+  int effectTier() const { return wallet.equippedVariant(fb::shop::kEffects); }
+  // Bonus da palheta (fracoes; total maximo ~+4%, ver shop.hpp)
+  void palhetaBonus(int tier, float& powerBonus, float& precisionBonus) const {
+    powerBonus = 0; precisionBonus = 0;
+    for (const fb::shop::Item& item : fb::shop::catalog())
+      if (item.category == fb::shop::kPaddles && item.variant == tier) {
+        powerBonus = item.powerPct / 100.0f;
+        precisionBonus = item.precisionPct / 100.0f;
+      }
+  }
+  // Reconcilia loja com a progressao (botoes desbloqueados/equipado e saldo)
+  void syncWalletFromProg() {
+    wallet.coins = prog.coins;
+    for (const fb::shop::Item& item : fb::shop::catalog())
+      if (item.category == fb::shop::kButtons && item.variant <= prog.unlocked)
+        wallet.grant(item.id);
+    for (const fb::shop::Item& item : fb::shop::catalog())
+      if (item.category == fb::shop::kButtons && item.variant == prog.equipped)
+        wallet.equip(item.id);
+    wallet.ensureDefaults();
+  }
+  void syncProgFromWallet() { prog.coins = wallet.coins; }
   // Time generico / editor de time proprio (sem marcas reais)
   int myKit = 0;           // indice em fb::kKits, ou -1 = time proprio
   int customPrim = 0, customSec = 5, customPattern = fb::kSash;
@@ -91,7 +120,7 @@ struct Game {
     return {{a.r,a.g,a.b}, {b.r,b.g,b.b}, customPattern, customName};
   }
   ResolvedKit oppResolvedKit() const {
-    if (mode == kVsAi || mode == kMenu || mode == kCollection || mode == kTeamSelect) {
+    if (mode == kVsAi || mode == kMenu || mode == kShop || mode == kTeamSelect) {
       int idx = myKit == 1 ? 0 : 1;
       const fb::TeamKit& k = fb::kitAt(idx);
       return {{k.primary.r,k.primary.g,k.primary.b},
@@ -129,20 +158,33 @@ struct Game {
         if (fscanf(f, " %63[^\n]", nameBuf) == 1)
           customName = fb::sanitizeTeamName(nameBuf);
       }
+      // Linha da loja (v0.5.0+): save antigo nao tem e e lido igual.
+      char lineBuf[1024];
+      while (fgets(lineBuf, sizeof(lineBuf), f)) {
+        std::string line(lineBuf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+          line.pop_back();
+        if (wallet.fromSaveLine(line)) break;
+      }
     }
     fclose(f);
+    // Progresso antigo manda nos botoes/saldo; loja guarda o resto.
+    syncWalletFromProg();
   }
   void saveProg() const {
     if (savePath.empty()) return;
     FILE* f = fopen(savePath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%d %d %d\n%d %d %d %d %s\n", prog.coins, prog.unlocked,
+    // Primeiras linhas identicas ao save antigo (compatibilidade);
+    // a linha SHOP1 acrescenta inventario/equipados da loja.
+    fprintf(f, "%d %d %d\n%d %d %d %d %s\n%s\n", prog.coins, prog.unlocked,
             prog.equipped, myKit, customPrim, customSec, customPattern,
-            customName.c_str());
+            customName.c_str(), wallet.toSaveLine().c_str());
     fclose(f);
   }
   void earnCoins(int amount, const char* why) {
     prog.earn(amount);
+    wallet.coins = prog.coins;  // espelho do saldo na carteira da loja
     coinsThisMatch += amount;
     saveProg();
     (void)why;
@@ -206,21 +248,75 @@ struct Game {
     return message;
   }
 
+  // Efeito de gol equipado na loja (so celebra o SEU gol com ele; gol do
+  // adversario usa o confete classico). Cor e comportamento mudam de verdade.
   void spawnGoalFx(int scorer) {
     goalAnim = 1.0f; scorePulse = 1.0f;
     goalSide = scorer == fb::kPlayer ? fb::kAi : fb::kPlayer;
     float gz = goalSide == fb::kPlayer ? fb::Field::kHalfLength : -fb::Field::kHalfLength;
+    float inward = -gz / fb::Field::kHalfLength;  // para dentro do campo
+    int effect = scorer == myTeam() ? effectTier() : 0;
     std::uniform_real_distribution<float> u(-1.0f, 1.0f), up(0.4f, 1.4f);
-    const Color cols[4] = {{0.98f,0.85f,0.15f},{0.2f,0.85f,0.9f},{0.95f,0.4f,0.75f},{0.45f,0.95f,0.4f}};
-    for (int i = 0; i < 90; i++) {
-      Particle pt;
-      pt.x = u(rng) * fb::Field::kGoalHalfWidth; pt.z = gz; pt.y = 0.10f;
-      pt.vx = u(rng) * 0.9f; pt.vz = -gz / fb::Field::kHalfLength * (0.4f + std::fabs(u(rng)));
-      pt.vy = up(rng) * 1.5f;
-      pt.maxLife = pt.life = 1.1f + std::fabs(u(rng)) * 0.9f;
-      pt.size = 0.016f + std::fabs(u(rng)) * 0.014f;
-      pt.color = cols[i % 4];
-      particles.push_back(pt);
+    auto push = [&](Particle pt) { particles.push_back(pt); };
+    if (effect == 1) {  // CHUVA DOURADA: cai devagar sobre o gol
+      const Color cols[3] = {{0.98f,0.80f,0.15f},{0.95f,0.65f,0.10f},{1.0f,0.92f,0.45f}};
+      for (int i = 0; i < 120; i++) {
+        Particle pt;
+        pt.x = u(rng) * 0.55f; pt.z = gz + inward * std::fabs(u(rng)) * 0.35f;
+        pt.y = 0.55f + std::fabs(u(rng)) * 0.45f;
+        pt.vx = u(rng) * 0.12f; pt.vz = inward * std::fabs(u(rng)) * 0.10f;
+        pt.vy = -0.05f - std::fabs(u(rng)) * 0.15f;
+        pt.grav = 0.30f;
+        pt.maxLife = pt.life = 1.7f + std::fabs(u(rng)) * 0.9f;
+        pt.size = 0.010f + std::fabs(u(rng)) * 0.010f;
+        pt.color = cols[i % 3];
+        push(pt);
+      }
+    } else if (effect == 2) {  // FOGOS: tres explosoes radiais
+      const Color cols[5] = {{0.98f,0.30f,0.25f},{0.98f,0.85f,0.15f},{0.25f,0.85f,0.95f},
+                             {0.55f,0.95f,0.35f},{0.95f,0.45f,0.90f}};
+      for (int burst = 0; burst < 3; burst++) {
+        float cx = (burst - 1) * 0.30f, cy = 0.48f + burst * 0.10f;
+        for (int i = 0; i < 42; i++) {
+          float a = u(rng) * 3.14159f, sp = 0.55f + std::fabs(u(rng)) * 0.85f;
+          Particle pt;
+          pt.x = cx; pt.z = gz + inward * 0.08f; pt.y = cy;
+          pt.vx = std::cos(a) * sp; pt.vy = std::sin(a) * sp;
+          pt.vz = inward * std::fabs(u(rng)) * 0.35f;
+          pt.grav = 0.55f;
+          pt.maxLife = pt.life = 0.9f + std::fabs(u(rng)) * 0.6f;
+          pt.size = 0.011f + std::fabs(u(rng)) * 0.010f;
+          pt.color = cols[(burst + i) % 5];
+          push(pt);
+        }
+      }
+    } else if (effect == 3) {  // AURORA: luzes que flutuam e sobem
+      const Color cols[4] = {{0.20f,0.95f,0.75f},{0.35f,0.95f,0.45f},
+                             {0.55f,0.45f,0.98f},{0.25f,0.75f,0.98f}};
+      for (int i = 0; i < 100; i++) {
+        Particle pt;
+        pt.x = u(rng) * 0.65f; pt.z = gz + inward * std::fabs(u(rng)) * 0.45f;
+        pt.y = 0.12f + std::fabs(u(rng)) * 0.40f;
+        pt.vx = u(rng) * 0.18f; pt.vz = inward * (0.05f + std::fabs(u(rng)) * 0.12f);
+        pt.vy = 0.22f + std::fabs(u(rng)) * 0.25f;
+        pt.grav = -0.06f;  // flutua para cima
+        pt.maxLife = pt.life = 1.9f + std::fabs(u(rng)) * 0.9f;
+        pt.size = 0.014f + std::fabs(u(rng)) * 0.014f;
+        pt.color = cols[i % 4];
+        push(pt);
+      }
+    } else {  // CONFETE CLASSICO
+      const Color cols[4] = {{0.98f,0.85f,0.15f},{0.2f,0.85f,0.9f},{0.95f,0.4f,0.75f},{0.45f,0.95f,0.4f}};
+      for (int i = 0; i < 90; i++) {
+        Particle pt;
+        pt.x = u(rng) * fb::Field::kGoalHalfWidth; pt.z = gz; pt.y = 0.10f;
+        pt.vx = u(rng) * 0.9f; pt.vz = inward * (0.4f + std::fabs(u(rng)));
+        pt.vy = up(rng) * 1.5f;
+        pt.maxLife = pt.life = 1.1f + std::fabs(u(rng)) * 0.9f;
+        pt.size = 0.016f + std::fabs(u(rng)) * 0.014f;
+        pt.color = cols[i % 4];
+        push(pt);
+      }
     }
   }
   void spawnImpactFx() {
@@ -246,7 +342,7 @@ struct Game {
     if (goalAnim > 0) goalAnim = std::max(0.0f, goalAnim - dt / 1.7f);
     if (scorePulse > 0) scorePulse = std::max(0.0f, scorePulse - dt / 0.9f);
     for (auto& pt : particles) {
-      pt.life -= dt; pt.vy -= 2.6f * dt;
+      pt.life -= dt; pt.vy -= 2.6f * pt.grav * dt;
       pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.z += pt.vz * dt;
       if (pt.y < 0.012f) { pt.y = 0.012f; pt.vy = std::fabs(pt.vy) * 0.35f; }
     }
@@ -363,8 +459,8 @@ struct Game {
       lastBeacon = 0;
     } else if (m == kMenu) {
       message = "ESCOLHA UM MODO";
-    } else if (m == kCollection) {
-      message = "COLECAO DE BOTOES";
+    } else if (m == kShop) {
+      message = "LOJA: MOEDAS GANHAS JOGANDO";
     } else if (m == kTeamSelect) {
       message = "ESCOLHA OU CRIE SEU TIME";
     }
@@ -381,8 +477,9 @@ struct Game {
         if (cmd == "SEARCH") {
           udp.sendTo(from, "FBVR1 BEACON");
         } else if (cmd == "JOIN") {
-          int gm = 0, gk = 1, gp = 1, gs = 5, gpat = fb::kSolid;
-          if (sscanf(msg.c_str(), "FBVR1 JOIN %d %d %d %d %d", &gm, &gk, &gp, &gs, &gpat) >= 1) {
+          int gm = 0, gk = 1, gp = 1, gs = 5, gpat = fb::kSolid, gpal = 0;
+          if (sscanf(msg.c_str(), "FBVR1 JOIN %d %d %d %d %d %d", &gm, &gk, &gp, &gs, &gpat, &gpal) >= 1) {
+            guestPalheta = std::max(0, std::min(4, gpal));
             guestMaterial = std::max(0, std::min(fb::kMaterialCount - 1, gm));
             oppKit = std::max(-1, std::min(fb::kKitCount - 1, gk));
             oppPrim = std::max(0, std::min(fb::kPaletteCount - 1, gp));
@@ -406,7 +503,8 @@ struct Game {
               turn == fb::kAi && phase == kAim) {
             for (auto& b : match.bodies)
               if (b.id == discId && b.team == fb::kAi && !b.isBall) {
-                fb::flick(b, dx, dz, power, match.material[fb::kAi]);
+                float pb, prb; palhetaBonus(guestPalheta, pb, prb);
+                fb::flick(b, dx, dz, power, match.material[fb::kAi], pb, prb);
                 phase = kMoving;
                 turn = fb::kPlayer;  // proximo turno e do anfitriao
                 message = "PETELECO DO OUTRO JOGADOR!";
@@ -427,8 +525,9 @@ struct Game {
           udp.peer = from;
           udp.hasPeer = true;
           char joinBuf[96];
-          snprintf(joinBuf, sizeof(joinBuf), "FBVR1 JOIN %d %d %d %d %d",
-                   prog.equipped, myKit, customPrim, customSec, customPattern);
+          snprintf(joinBuf, sizeof(joinBuf), "FBVR1 JOIN %d %d %d %d %d %d",
+                   prog.equipped, myKit, customPrim, customSec, customPattern,
+                   palhetaTier());
           udp.sendPeer(joinBuf);
           mode = kGuestPlay;
           guestConnected = false;
@@ -600,7 +699,8 @@ struct Game {
     }
     for (auto& b : match.bodies)
       if (b.id == discId) {
-        fb::flick(b, dx, dz, power, match.material[myTeam()]);
+        float pb, prb; palhetaBonus(palhetaTier(), pb, prb);
+        fb::flick(b, dx, dz, power, match.material[myTeam()], pb, prb);
         break;
       }
     phase = kMoving;
@@ -655,7 +755,7 @@ const MenuButton kButtons[kButtonCount] = {
     {"JOGAR CONTRA A IA", kVsAi, 1.72f},
     {"CRIAR SALA (2 JOGADORES)", kHostWait, 1.53f},
     {"ENTRAR NA SALA", kGuestSearch, 1.34f},
-    {"COLECAO DE BOTOES", kCollection, 1.15f},
+    {"LOJA", kShop, 1.15f},
     {"MEU TIME", kTeamSelect, 0.96f},
     {"MODO VR / REALIDADE MISTA", kMenu, 0.77f},  // alterna passthrough
 };
@@ -669,6 +769,38 @@ struct HandInput {
   float thumbX = 0, thumbY = 0;  // analogico (zoom)
 };
 
+// Layout da tela da loja (painel em kMenuZ, coordenadas de design).
+constexpr float kShopTabY = 1.63f;
+constexpr float kShopRowY0 = 1.43f, kShopRowStep = 0.132f, kShopRowH = 0.118f;
+inline float shopTabX(int c) { return -0.92f + c * 0.46f; }
+inline float shopRowY(int i) { return kShopRowY0 - i * kShopRowStep; }
+// Cor principal de previa/uso de cada item da loja, por categoria e variante.
+inline Color shopItemColor(int category, int variant) {
+  static const Color kMat[8] = {
+      {0.20f,0.45f,0.95f},{0.55f,0.36f,0.18f},{0.72f,0.45f,0.20f},{0.78f,0.80f,0.84f},
+      {0.95f,0.75f,0.18f},{0.88f,0.90f,0.94f},{0.55f,0.90f,0.98f},{0.42f,0.45f,0.50f}};
+  static const Color kPalheta[5] = {
+      {0.55f,0.36f,0.18f},{0.10f,0.75f,0.70f},{0.16f,0.17f,0.20f},
+      {0.95f,0.75f,0.18f},{0.55f,0.62f,0.72f}};
+  static const Color kMesa[5] = {
+      {0.07f,0.47f,0.20f},{0.10f,0.62f,0.24f},{0.04f,0.38f,0.18f},
+      {0.03f,0.22f,0.28f},{0.05f,0.50f,0.28f}};
+  static const Color kCaixa[4] = {
+      {0.35f,0.38f,0.42f},{0.98f,0.45f,0.35f},{0.80f,0.83f,0.88f},{0.95f,0.75f,0.18f}};
+  static const Color kEfeito[4] = {
+      {0.95f,0.40f,0.75f},{0.98f,0.80f,0.15f},{0.98f,0.30f,0.25f},{0.20f,0.95f,0.75f}};
+  auto pick = [](const Color* table, int count, int idx) {
+    return table[std::max(0, std::min(count - 1, idx))];
+  };
+  switch (category) {
+    case fb::shop::kButtons: return pick(kMat, 8, variant);
+    case fb::shop::kPaddles: return pick(kPalheta, 5, variant);
+    case fb::shop::kTables: return pick(kMesa, 5, variant);
+    case fb::shop::kBoxes: return pick(kCaixa, 4, variant);
+    default: return pick(kEfeito, 4, variant);
+  }
+}
+
 struct App {
   Game game;
   Renderer renderer;
@@ -677,7 +809,10 @@ struct App {
   float zoom = 1.0f, zoomTarget = 1.0f;  // zoom suave da vista da mesa
   bool passthroughAvailable = false;     // XR_FB_passthrough presente
   bool mixedReality = false;             // mesa virtual sobre o ambiente real
-  int hoverRow = -1;                     // linha da colecao sob o raio
+  int hoverRow = -1;                     // linha da loja sob o raio
+  int hoverTab = -1;                     // aba da loja sob o raio
+  int shopTab = fb::shop::kButtons;      // categoria aberta na loja
+  std::string pendingBuyId;              // compra armada aguardando confirmacao
 
   // fisica -> mundo (com virada de 180 graus para o guest ver o time dele perto)
   Vec3 physToWorld(float x, float z, float y) const {
@@ -710,7 +845,7 @@ struct App {
   }
 
   void handleInput(const HandInput hands[2], float dt) {
-    hoverButton = -1; hoverRow = -1;
+    hoverButton = -1; hoverRow = -1; hoverTab = -1;
     // Zoom: analogico de qualquer controle (cima aproxima); clique reseta.
     for (int h = 0; h < 2; h++) {
       float axis = hands[h].thumbY + hands[h].thumbX * 0.6f;
@@ -745,36 +880,95 @@ struct App {
         }
         continue;
       }
-      if (game.mode == kCollection) {
-        if (in.secondaryPressed) { game.startMode(kMenu); return; }
+      if (game.mode == kShop) {
+        // B/Y: cancela a compra armada; sem compra armada, volta ao menu.
+        if (in.secondaryPressed) {
+          if (!pendingBuyId.empty()) {
+            pendingBuyId.clear();
+            game.message = "COMPRA CANCELADA";
+            game.pulse(h, 0.3f, 0.05f);
+          } else {
+            game.startMode(kMenu);
+          }
+          return;
+        }
         float t = std::fabs(in.ray.dir.z) > 1e-6f ? (kMenuZ - in.ray.origin.z) / in.ray.dir.z : -1;
         if (t > 0) {
           float x = (in.ray.origin.x + in.ray.dir.x * t) / zoom;
           float y = kTableY + (in.ray.origin.y + in.ray.dir.y * t - kTableY) / zoom;
-          if (std::fabs(x) < 0.95f) {
-            for (int i = 0; i < fb::kMaterialCount; i++) {
-              float rowY = 1.62f - i * 0.155f;
-              if (std::fabs(y - rowY) <= 0.072f) {
-                hoverRow = i;
-                if (in.triggerPressed) {
-                  if (i <= game.prog.unlocked) {
-                    game.prog.equip(i);
-                    game.saveProg();
-                    game.message = std::string("EQUIPADO: ") + fb::kMaterials[i].name;
-                    game.pulse(h, 0.5f, 0.05f);
-                  } else if (i == game.prog.unlocked + 1) {
-                    if (game.prog.buyNext()) {
-                      game.saveProg();
-                      game.message = std::string("DESBLOQUEADO: ") + fb::kMaterials[i].name;
-                      game.pulse(h, 0.9f, 0.18f);
-                    } else {
-                      game.message = "MOEDAS INSUFICIENTES. JOGUE PARA GANHAR";
-                      game.pulse(h, 0.25f, 0.08f);
-                    }
-                  } else {
-                    game.message = "DESBLOQUEIE O ANTERIOR PRIMEIRO";
-                    game.pulse(h, 0.25f, 0.08f);
+          // Abas de categoria
+          for (int c = 0; c < fb::shop::kCategoryCount; c++) {
+            if (std::fabs(x - shopTabX(c)) <= 0.22f && std::fabs(y - kShopTabY) <= 0.065f) {
+              hoverTab = c;
+              if (in.triggerPressed && c != shopTab) {
+                shopTab = c;
+                pendingBuyId.clear();
+                game.message = std::string("LOJA: ") + fb::shop::categoryName(c);
+                game.pulse(h, 0.4f, 0.04f);
+              }
+            }
+          }
+          // Itens da categoria aberta
+          std::vector<const fb::shop::Item*> items = fb::shop::itemsInCategory(shopTab);
+          if (std::fabs(x) < 1.15f) {
+            for (int i = 0; i < (int)items.size(); i++) {
+              if (std::fabs(y - shopRowY(i)) > kShopRowH * 0.5f) continue;
+              hoverRow = i;
+              if (!in.triggerPressed) continue;
+              const fb::shop::Item& item = *items[i];
+              fb::shop::Wallet& wallet = game.wallet;
+              if (wallet.isEquipped(item.id)) {
+                pendingBuyId.clear();
+                game.message = "JA EQUIPADO: " + item.name;
+                game.pulse(h, 0.3f, 0.04f);
+              } else if (wallet.owns(item.id)) {
+                pendingBuyId.clear();
+                wallet.equip(item.id);
+                if (item.category == fb::shop::kButtons)
+                  game.prog.equipped = item.variant;
+                game.syncProgFromWallet();
+                game.saveProg();
+                game.message = "EQUIPADO: " + item.name;
+                game.pulse(h, 0.5f, 0.05f);
+              } else if (!wallet.prerequisiteMet(item)) {
+                pendingBuyId.clear();
+                game.message = "DESBLOQUEIE O MATERIAL ANTERIOR PRIMEIRO";
+                game.pulse(h, 0.25f, 0.08f);
+              } else if (!wallet.canAfford(item)) {
+                pendingBuyId.clear();
+                char buf[96];
+                snprintf(buf, sizeof(buf), "SALDO INSUFICIENTE: FALTAM %d MOEDAS",
+                         item.price - wallet.coins);
+                game.message = buf;
+                game.pulse(h, 0.25f, 0.08f);
+              } else if (pendingBuyId != item.id) {
+                // Primeiro clique arma a confirmacao (nada e cobrado ainda).
+                pendingBuyId = item.id;
+                char buf[128];
+                snprintf(buf, sizeof(buf), "CONFIRMAR COMPRA? %s POR %d MOEDAS",
+                         item.name.c_str(), item.price);
+                game.message = buf;
+                game.pulse(h, 0.45f, 0.05f);
+              } else {
+                // Segundo clique no mesmo item confirma a compra.
+                pendingBuyId.clear();
+                fb::shop::BuyResult result = wallet.buy(item.id);
+                if (result == fb::shop::kBought) {
+                  wallet.equip(item.id);
+                  if (item.category == fb::shop::kButtons) {
+                    game.prog.unlocked = std::max(game.prog.unlocked, item.variant);
+                    game.prog.equipped = item.variant;
                   }
+                  game.syncProgFromWallet();
+                  game.saveProg();
+                  game.message = "COMPRADO E EQUIPADO: " + item.name;
+                  game.pulse(h, 0.9f, 0.18f);
+                } else if (result == fb::shop::kInsufficientCoins) {
+                  game.message = "SALDO INSUFICIENTE. JOGUE PARA GANHAR MOEDAS";
+                  game.pulse(h, 0.25f, 0.08f);
+                } else {
+                  game.message = "NAO FOI POSSIVEL COMPRAR AGORA";
+                  game.pulse(h, 0.25f, 0.08f);
                 }
               }
             }
@@ -901,20 +1095,42 @@ struct App {
       r.box(W(0, -0.05f, -1.2f), {7, 0.1f, 7}, {0.13f, 0.14f, 0.17f});
       r.box(W(0, 1.6f, -3.6f), {7, 3.2f, 0.1f}, {0.10f, 0.12f, 0.16f});
     }
-    // Mesa maior (tabua oficial ampliada p/ VR): madeira com veio procedural
+    // Mesa maior (tabua oficial ampliada p/ VR). O estilo vem da mesa/campo
+    // equipado na loja: madeira, grama, alambrado e linhas mudam de verdade.
+    struct TableStyle { Color wood, woodAlt, grassA, grassB, rail, railTop, line; };
+    static const TableStyle kTableStyles[5] = {
+        // CAMPO CLASSICO
+        {{0.34f,0.20f,0.11f},{0.42f,0.27f,0.15f},{0.07f,0.47f,0.20f},{0.05f,0.40f,0.17f},
+         {0.16f,0.34f,0.30f},{0.85f,0.88f,0.90f},{0.95f,0.97f,0.98f}},
+        // LISTRADO PRO: faixas fortes, alambrado azul
+        {{0.30f,0.18f,0.10f},{0.38f,0.24f,0.13f},{0.12f,0.65f,0.26f},{0.03f,0.34f,0.14f},
+         {0.10f,0.25f,0.55f},{0.95f,0.97f,0.98f},{0.97f,0.98f,1.0f}},
+        // MADEIRA NOBRE: madeira escura, filete dourado
+        {{0.24f,0.12f,0.05f},{0.34f,0.18f,0.08f},{0.05f,0.42f,0.19f},{0.04f,0.35f,0.16f},
+         {0.20f,0.12f,0.06f},{0.85f,0.65f,0.20f},{0.96f,0.93f,0.85f}},
+        // CAMPO NOTURNO: noite azulada, linhas brilhantes
+        {{0.07f,0.09f,0.20f},{0.10f,0.13f,0.28f},{0.03f,0.26f,0.30f},{0.02f,0.19f,0.24f},
+         {0.05f,0.12f,0.25f},{0.35f,0.95f,0.98f},{0.45f,0.98f,1.0f}},
+        // MESA OURO: mesa dourada, grama esmeralda
+        {{0.72f,0.52f,0.12f},{0.88f,0.68f,0.18f},{0.05f,0.52f,0.28f},{0.04f,0.42f,0.23f},
+         {0.62f,0.45f,0.10f},{0.98f,0.85f,0.25f},{0.98f,0.95f,0.82f}},
+    };
+    const TableStyle& ts = kTableStyles[std::max(0, std::min(4, game.tableTier()))];
     const float tableW = fb::Field::kHalfWidth * 2 + 0.42f;
     const float tableL = fb::Field::kHalfLength * 2 + 0.62f;
-    r.box(W(0, kTableY - 0.04f, kTableZ), {tableW, 0.08f, tableL}, {0.34f, 0.20f, 0.11f});
+    r.box(W(0, kTableY - 0.04f, kTableZ), {tableW, 0.08f, tableL}, ts.wood);
     for (int i = 0; i < 14; i++) {  // veios da madeira nas bordas
       float x = -tableW * 0.5f + (i + 0.5f) * tableW / 14.0f;
-      float tone = 0.30f + 0.10f * std::fabs(std::sin(i * 2.7f));
-      r.box(W(x, kTableY + 0.001f, kTableZ), {tableW / 14.0f - 0.004f, 0.004f, tableL},
-            {tone + 0.08f, tone * 0.62f, tone * 0.34f});
+      float tone = 0.5f + 0.5f * std::fabs(std::sin(i * 2.7f));
+      Color vein{ts.wood.r + (ts.woodAlt.r - ts.wood.r) * tone,
+                 ts.wood.g + (ts.woodAlt.g - ts.wood.g) * tone,
+                 ts.wood.b + (ts.woodAlt.b - ts.wood.b) * tone};
+      r.box(W(x, kTableY + 0.001f, kTableZ), {tableW / 14.0f - 0.004f, 0.004f, tableL}, vein);
     }
     // Campo com faixas de grama alternadas
     for (int i = 0; i < 10; i++) {
       float z0 = -fb::Field::kHalfLength + i * (fb::Field::kHalfLength * 2 / 10.0f);
-      Color grass = i % 2 ? Color{0.05f, 0.40f, 0.17f} : Color{0.07f, 0.47f, 0.20f};
+      Color grass = i % 2 ? ts.grassB : ts.grassA;
       r.box(W(0, kTableY + 0.004f, kTableZ + z0 + fb::Field::kHalfLength / 10.0f),
             {fb::Field::kHalfWidth * 2 + 0.10f, 0.010f, fb::Field::kHalfLength * 2 / 10.0f + 0.002f},
             grass);
@@ -922,27 +1138,26 @@ struct App {
     for (float sx : {-tableW * 0.42f, tableW * 0.42f})
       for (float sz : {-tableL * 0.42f, tableL * 0.42f})
         r.box(W(sx, kTableY / 2 - 0.04f, kTableZ + sz), {0.10f, kTableY - 0.08f, 0.10f},
-              {0.23f, 0.14f, 0.08f});
+              {ts.wood.r * 0.7f, ts.wood.g * 0.7f, ts.wood.b * 0.7f});
     // Alambrado baixo em volta do campo
-    Color rail{0.16f, 0.34f, 0.30f};
     for (float sx : {-fb::Field::kHalfWidth - 0.045f, fb::Field::kHalfWidth + 0.045f}) {
-      r.box(W(sx, kTableY + 0.035f, kTableZ), {0.02f, 0.07f, fb::Field::kHalfLength * 2 + 0.1f}, rail);
+      r.box(W(sx, kTableY + 0.035f, kTableZ), {0.02f, 0.07f, fb::Field::kHalfLength * 2 + 0.1f}, ts.rail);
       r.box(W(sx, kTableY + 0.075f, kTableZ), {0.03f, 0.015f, fb::Field::kHalfLength * 2 + 0.1f},
-            {0.85f, 0.88f, 0.90f});
+            ts.railTop);
     }
-    // Linhas do campo
+    // Linhas do campo (cor do estilo equipado; traves seguem brancas)
     float lineY = kTableY + 0.011f;
     Color white{0.95f, 0.97f, 0.98f};
     auto line = [&](float x, float z, float w, float d) {
-      r.box(W(x, lineY, kTableZ + z), {w, 0.004f, d}, white);
+      r.box(W(x, lineY, kTableZ + z), {w, 0.004f, d}, ts.line);
     };
     line(0, 0, fb::Field::kHalfWidth * 2, 0.022f);
     line(-fb::Field::kHalfWidth, 0, 0.022f, fb::Field::kHalfLength * 2);
     line(fb::Field::kHalfWidth, 0, 0.022f, fb::Field::kHalfLength * 2);
     line(0, -fb::Field::kHalfLength, fb::Field::kHalfWidth * 2, 0.022f);
     line(0, fb::Field::kHalfLength, fb::Field::kHalfWidth * 2, 0.022f);
-    r.ring(W(0, lineY, kTableZ), 0.86f, white);
-    r.disc(W(0, lineY, kTableZ), 0.05f, 0.006f, white);
+    r.ring(W(0, lineY, kTableZ), 0.86f, ts.line);
+    r.disc(W(0, lineY, kTableZ), 0.05f, 0.006f, ts.line);
     for (float side : {-1.0f, 1.0f}) {
       // Area grande e pequena + marca do penalti
       line(0, side * (fb::Field::kHalfLength - 0.42f), 1.10f, 0.022f);
@@ -951,7 +1166,7 @@ struct App {
       line(0, side * (fb::Field::kHalfLength - 0.18f), 0.62f, 0.022f);
       line(-0.31f, side * (fb::Field::kHalfLength - 0.09f), 0.022f, 0.18f);
       line(0.31f, side * (fb::Field::kHalfLength - 0.09f), 0.022f, 0.18f);
-      r.disc(W(0, lineY, kTableZ + side * (fb::Field::kHalfLength - 0.30f)), 0.035f, 0.006f, white);
+      r.disc(W(0, lineY, kTableZ + side * (fb::Field::kHalfLength - 0.30f)), 0.035f, 0.006f, ts.line);
       // Traves, travessao e rede (balanca no gol)
       float gz = kTableZ + side * fb::Field::kHalfLength;
       float shake = 0;
@@ -1024,13 +1239,42 @@ struct App {
       Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f}
                           : (matIdx == 0 ? kit.sec : matCol);
       float flip = game.isGuest() ? 3.14159f : 0.0f;
+      // Caixa colecionavel equipada: acabamento/borda nos botoes do seu time.
+      int box = b.team == game.myTeam() ? game.boxTier() : 0;
+      Color boxCol = shopItemColor(fb::shop::kBoxes, box);
       if (b.isGk) {
+        if (box > 0)  // moldura da caixa sob o bloco do goleiro
+          r.box({p.x, p.y + 0.012f, p.z},
+                {fb::kGkHalfW * 2.14f, 0.010f, fb::kGkHalfD * 2.35f}, boxCol, flip);
         // Goleiro: bloco retangular com faixa e numero
         r.box({p.x, p.y + 0.030f, p.z}, {fb::kGkHalfW * 2, 0.042f, fb::kGkHalfD * 2}, main, flip);
         r.box({p.x, p.y + 0.053f, p.z}, {fb::kGkHalfW * 2.02f, 0.008f, fb::kGkHalfD * 1.2f}, trim, flip);
         r.box({p.x, p.y + 0.030f, p.z}, {fb::kGkHalfW * 0.35f, 0.044f, fb::kGkHalfD * 2.05f}, dark, flip);
         r.textFlat("1", {p.x, p.y + 0.058f, p.z}, 0.045f, {0.10f, 0.10f, 0.12f}, flip);
       } else {
+        if (box == 1) {  // CAIXA BAIRRO: borda colorida grossa
+          r.disc({p.x, p.y + 0.011f, p.z}, b.r * 2.22f, 0.010f, boxCol);
+          r.disc({p.x, p.y + 0.017f, p.z}, b.r * 2.06f, 0.006f,
+                 {0.10f, 0.75f, 0.70f});
+        } else if (box == 2) {  // CAIXA ESTADIO: borda prata com rebites
+          r.disc({p.x, p.y + 0.011f, p.z}, b.r * 2.24f, 0.011f, boxCol);
+          r.ring({p.x, p.y + 0.018f, p.z}, b.r * 2.12f, {0.45f, 0.48f, 0.52f});
+          for (int k = 0; k < 8; k++) {
+            float a = k * 0.785398f;
+            r.sphere({p.x + std::cos(a) * b.r * 1.06f, p.y + 0.020f,
+                      p.z + std::sin(a) * b.r * 1.06f},
+                     0.011f, {0.92f, 0.94f, 0.97f});
+          }
+        } else if (box == 3) {  // CAIXA LENDA: borda ouro, aro violeta e gema
+          r.disc({p.x, p.y + 0.011f, p.z}, b.r * 2.30f, 0.012f, boxCol);
+          r.ring({p.x, p.y + 0.019f, p.z}, b.r * 2.16f, {0.45f, 0.20f, 0.75f});
+          for (int k = 0; k < 8; k++) {
+            float a = k * 0.785398f + 0.392699f;
+            r.sphere({p.x + std::cos(a) * b.r * 1.10f, p.y + 0.021f,
+                      p.z + std::sin(a) * b.r * 1.10f},
+                     0.012f, {0.98f, 0.85f, 0.20f});
+          }
+        }
         // Botao tronco-conico de acrilico: base, faixa e numero
         r.button({p.x, p.y + 0.026f, p.z}, b.r * 2, 0.034f, main, b.angle);
         r.disc({p.x, p.y + 0.044f, p.z}, b.r * 1.28f, 0.005f, trim);
@@ -1048,6 +1292,9 @@ struct App {
         snprintf(num, sizeof(num), "%d", b.number);
         r.textFlat(num, {p.x, p.y + 0.051f, p.z}, b.number >= 10 ? 0.034f : 0.042f,
                    {0.97f, 0.97f, 0.97f}, flip);
+        if (box == 3)  // selo/gema da caixa lenda
+          r.sphere({p.x + b.r * 0.62f, p.y + 0.052f, p.z - b.r * 0.62f}, 0.016f,
+                   {0.75f, 0.35f, 0.98f});
       }
     }
     // Aneis de impacto e particulas
@@ -1063,13 +1310,16 @@ struct App {
       float s = pt.size * std::min(1.0f, pt.life / 0.25f);
       r.box(p, {s, s, s}, pt.color, pt.life * 7.0f);
     }
-    // Mira: anel no botao + seta de direcao/forca
+    // Mira: anel no botao + palheta equipada atras dele + seta de forca.
+    // A palheta muda de cor/tamanho por tier (classica a titanio).
     if (game.aiming) {
+      int palTier = game.palhetaTier();
+      Color palCol = shopItemColor(fb::shop::kPaddles, palTier);
       for (size_t i = 0; i < game.match.bodies.size(); i++) {
         const fb::Body& b = game.match.bodies[i];
         if (b.id != game.aimDiscId) continue;
         Vec3 p = physToWorld(game.renderX[i], game.renderZ[i], kTableY + 0.012f);
-        r.ring(p, b.r * 2.7f, {0.98f, 0.85f, 0.15f});
+        r.ring(p, b.r * 2.7f, palTier == 0 ? Color{0.98f, 0.85f, 0.15f} : palCol);
         float dx = game.aimStartX - game.aimCurX;
         float dz = game.aimStartZ - game.aimCurZ;
         float len = std::hypot(dx, dz);
@@ -1082,6 +1332,24 @@ struct App {
           Color col{0.2f + power * 0.8f, 0.9f - power * 0.55f, 0.25f};
           r.beam({p.x, kTableY + 0.045f + yOffset, p.z}, tip, 0.018f + power * 0.02f, col);
           r.sphere(tip, 0.05f, col);
+          // Palheta: lamina atras do botao, perpendicular a direcao do chute,
+          // com cabo; carbono/dourada/titanio ganham filete claro na lamina.
+          Vec3 dirW = normalize(Vec3{tip.x - p.x, 0, tip.z - p.z});
+          Vec3 back = p - dirW * (b.r + 0.045f + power * 0.05f);
+          float rotY = std::atan2(-dirW.x, -dirW.z);
+          float bladeW = 0.13f + palTier * 0.012f;
+          r.box({back.x, kTableY + 0.030f + yOffset, back.z},
+                {bladeW, 0.016f + palTier * 0.002f, 0.030f}, palCol, rotY);
+          if (palTier >= 2)
+            r.box({back.x, kTableY + 0.042f + yOffset, back.z},
+                  {bladeW * 0.92f, 0.006f, 0.010f},
+                  palTier >= 3 ? Color{0.98f, 0.90f, 0.45f}
+                               : Color{0.75f, 0.80f, 0.85f},
+                  rotY);
+          Vec3 grip = back - dirW * 0.055f;
+          r.box({grip.x, kTableY + 0.026f + yOffset, grip.z},
+                {0.035f, 0.020f, 0.085f},
+                {palCol.r * 0.55f, palCol.g * 0.55f, palCol.b * 0.55f}, rotY);
         }
       }
     }
@@ -1129,51 +1397,97 @@ struct App {
       r.text("11X11 - 2 TEMPOS DE 3 MIN - ANALOGICO: ZOOM", W(0, 0.49f, kMenuZ), 0.055f,
              {0.65f, 0.72f, 0.80f});
     }
-    if (game.mode == kCollection) {
-      r.box(W(0, 1.18f, kMenuZ - 0.03f), {2.05f, 1.55f, 0.03f}, {0.04f, 0.08f, 0.13f});
+    if (game.mode == kShop) {
+      r.box(W(0, 1.03f, kMenuZ - 0.03f), {2.45f, 1.80f, 0.03f}, {0.04f, 0.08f, 0.13f});
       char title[96];
-      snprintf(title, sizeof(title), "COLECAO - MOEDAS %d", game.prog.coins);
-      r.text(title, W(0, 1.84f, kMenuZ), 0.09f, {0.98f, 0.85f, 0.15f});
-      r.text("FOR PRE DES DEF EFE", W(0.42f, 1.73f, kMenuZ), 0.05f, {0.65f, 0.72f, 0.80f});
-      static const Color kMatCol[8] = {
-          {0.20f,0.45f,0.95f},{0.55f,0.36f,0.18f},{0.72f,0.45f,0.20f},{0.78f,0.80f,0.84f},
-          {0.95f,0.75f,0.18f},{0.88f,0.90f,0.94f},{0.55f,0.90f,0.98f},{0.42f,0.45f,0.50f}};
-      for (int i = 0; i < fb::kMaterialCount; i++) {
-        float rowY = 1.62f - i * 0.155f;
-        bool unlocked = i <= game.prog.unlocked;
-        bool equipped = i == game.prog.equipped;
-        Color bg = i == hoverRow ? Color{0.10f, 0.45f, 0.42f}
-                   : equipped ? Color{0.16f, 0.30f, 0.18f} : Color{0.08f, 0.16f, 0.24f};
-        r.box(W(0, rowY, kMenuZ), {1.95f, 0.135f, 0.02f}, bg);
-        r.button(W(-0.86f, rowY, kMenuZ + 0.05f), 0.11f, 0.035f,
-                 unlocked ? kMatCol[i] : Color{0.25f, 0.27f, 0.30f});
-        char line[96];
-        if (equipped)
-          snprintf(line, sizeof(line), "%s (EQUIPADO)", fb::kMaterials[i].name);
-        else if (unlocked)
-          snprintf(line, sizeof(line), "%s", fb::kMaterials[i].name);
-        else
-          snprintf(line, sizeof(line), "%s - %d MOEDAS", fb::kMaterials[i].name,
-                   fb::kMaterials[i].cost);
-        r.text(line, W(-0.38f, rowY, kMenuZ + 0.02f), 0.062f,
-               unlocked ? Color{0.97f,0.98f,1.0f} : Color{0.55f,0.60f,0.68f});
-        const int attrs[5] = {fb::kMaterials[i].power, fb::kMaterials[i].precision,
-                              fb::kMaterials[i].slide, fb::kMaterials[i].defense,
-                              fb::kMaterials[i].curve};
-        for (int a = 0; a < 5; a++) {
-          float bx = 0.18f + a * 0.17f;
-          r.box(W(bx, rowY - 0.035f, kMenuZ + 0.015f), {0.13f, 0.018f, 0.01f},
-                {0.16f, 0.20f, 0.26f});
-          r.box(W(bx - 0.065f + attrs[a] * 0.0065f, rowY - 0.035f, kMenuZ + 0.02f),
-                {attrs[a] * 0.013f, 0.018f, 0.01f}, {0.18f, 0.83f, 0.75f});
-          char num[4]; snprintf(num, sizeof(num), "%d", attrs[a]);
-          r.text(num, W(bx, rowY + 0.028f, kMenuZ + 0.02f), 0.045f, {0.85f, 0.90f, 0.95f});
-        }
+      snprintf(title, sizeof(title), "LOJA - MOEDAS %d", game.wallet.coins);
+      r.text(title, W(0, 1.83f, kMenuZ), 0.095f, {0.98f, 0.85f, 0.15f});
+      // Abas de categoria
+      for (int c = 0; c < fb::shop::kCategoryCount; c++) {
+        Color bg = c == shopTab ? Color{0.10f, 0.50f, 0.45f}
+                   : c == hoverTab ? Color{0.12f, 0.32f, 0.38f}
+                                   : Color{0.08f, 0.16f, 0.24f};
+        r.box(W(shopTabX(c), kShopTabY, kMenuZ), {0.44f, 0.13f, 0.02f}, bg);
+        r.text(fb::shop::categoryName(c), W(shopTabX(c), kShopTabY, kMenuZ + 0.02f),
+               0.055f, {0.97f, 0.98f, 1.0f});
       }
-      r.text("GATILHO: EQUIPAR/DESBLOQUEAR   B/Y: VOLTAR", W(0, 0.30f, kMenuZ), 0.055f,
-             {0.65f, 0.72f, 0.80f});
-      r.text("GANHE MOEDAS: GOL 10 - VITORIA 50 - PARTIDA 30", W(0, 0.20f, kMenuZ), 0.05f,
-             {0.98f, 0.85f, 0.15f});
+      auto textLeft = [&](const std::string& str, float x, float y, float charH,
+                          Color col) {
+        float w = (float)str.size() * charH * 0.8f - charH / 5.0f;
+        r.text(str, W(x + w * 0.5f, y, kMenuZ + 0.02f), charH, col);
+      };
+      static const Color kRarityCol[4] = {
+          {0.65f,0.72f,0.80f},{0.35f,0.75f,0.98f},{0.75f,0.50f,0.98f},{0.98f,0.85f,0.15f}};
+      std::vector<const fb::shop::Item*> items = fb::shop::itemsInCategory(shopTab);
+      for (int i = 0; i < (int)items.size(); i++) {
+        const fb::shop::Item& item = *items[i];
+        float rowY = shopRowY(i);
+        bool owned = game.wallet.owns(item.id);
+        bool equipped = game.wallet.isEquipped(item.id);
+        bool pending = pendingBuyId == item.id;
+        bool locked = !owned && !game.wallet.prerequisiteMet(item);
+        bool afford = game.wallet.canAfford(item);
+        Color bg = pending ? Color{0.45f, 0.32f, 0.08f}
+                   : i == hoverRow ? Color{0.10f, 0.45f, 0.42f}
+                   : equipped ? Color{0.16f, 0.32f, 0.18f}
+                   : owned ? Color{0.10f, 0.20f, 0.32f}
+                           : Color{0.08f, 0.16f, 0.24f};
+        r.box(W(0, rowY, kMenuZ), {2.30f, kShopRowH, 0.02f}, bg);
+        // Previa visual do item
+        Color col = shopItemColor(item.category, item.variant);
+        if (!owned && !afford && !locked) col = {col.r * 0.55f, col.g * 0.55f, col.b * 0.55f};
+        float px = -1.02f;
+        if (item.category == fb::shop::kButtons) {
+          r.button(W(px, rowY, kMenuZ + 0.05f), 0.105f, 0.035f, col);
+        } else if (item.category == fb::shop::kBoxes) {
+          r.disc(W(px, rowY, kMenuZ + 0.04f), 0.115f, 0.012f, col);
+          r.button(W(px, rowY, kMenuZ + 0.055f), 0.09f, 0.032f, {0.20f, 0.45f, 0.95f});
+        } else if (item.category == fb::shop::kPaddles) {
+          r.box(W(px, rowY + 0.018f, kMenuZ + 0.04f), {0.17f, 0.040f, 0.025f}, col);
+          r.box(W(px, rowY - 0.032f, kMenuZ + 0.04f), {0.045f, 0.065f, 0.025f},
+                {col.r * 0.6f, col.g * 0.6f, col.b * 0.6f});
+        } else if (item.category == fb::shop::kTables) {
+          Color wood = item.variant == 4 ? Color{0.85f, 0.65f, 0.15f}
+                       : item.variant == 3 ? Color{0.08f, 0.10f, 0.22f}
+                       : item.variant == 2 ? Color{0.28f, 0.14f, 0.06f}
+                                           : Color{0.38f, 0.24f, 0.13f};
+          r.box(W(px, rowY, kMenuZ + 0.035f), {0.19f, 0.105f, 0.02f}, wood);
+          r.box(W(px, rowY, kMenuZ + 0.045f), {0.155f, 0.080f, 0.02f}, col);
+          r.box(W(px, rowY, kMenuZ + 0.055f), {0.012f, 0.080f, 0.01f},
+                item.variant == 3 ? Color{0.35f, 0.95f, 0.98f} : Color{0.95f, 0.97f, 0.98f});
+        } else {  // efeitos: tres esferas nas cores do efeito
+          r.sphere(W(px - 0.045f, rowY + 0.015f, kMenuZ + 0.05f), 0.045f, col);
+          r.sphere(W(px + 0.005f, rowY - 0.028f, kMenuZ + 0.05f), 0.038f,
+                   {0.98f, 0.85f, 0.15f});
+          r.sphere(W(px + 0.05f, rowY + 0.022f, kMenuZ + 0.05f), 0.034f,
+                   item.variant == 3 ? Color{0.55f, 0.45f, 0.98f}
+                                     : Color{0.25f, 0.85f, 0.95f});
+        }
+        textLeft(item.name, -0.88f, rowY + 0.027f, 0.058f,
+                 locked ? Color{0.55f, 0.60f, 0.68f} : Color{0.97f, 0.98f, 1.0f});
+        std::string sub = std::string(fb::shop::rarityName(item.rarity)) + " - " +
+                          item.description;
+        textLeft(sub, -0.88f, rowY - 0.033f, 0.042f, kRarityCol[item.rarity]);
+        // Estado/preco a direita
+        std::string state;
+        Color stateCol;
+        if (pending) { state = "CONFIRMAR COMPRA?"; stateCol = {0.98f, 0.85f, 0.15f}; }
+        else if (equipped) { state = "EQUIPADO"; stateCol = {0.45f, 0.95f, 0.45f}; }
+        else if (owned) { state = "POSSUI - EQUIPAR"; stateCol = {0.85f, 0.92f, 0.98f}; }
+        else if (locked) { state = "BLOQUEADO"; stateCol = {0.55f, 0.60f, 0.68f}; }
+        else {
+          char buf[48];
+          snprintf(buf, sizeof(buf), "%d MOEDAS", item.price);
+          state = buf;
+          stateCol = afford ? Color{0.98f, 0.85f, 0.15f} : Color{0.98f, 0.50f, 0.40f};
+        }
+        r.text(state, W(0.82f, rowY, kMenuZ + 0.02f), pending ? 0.047f : 0.052f, stateCol);
+      }
+      r.text(game.message, W(0, 0.39f, kMenuZ), 0.05f, {0.98f, 0.85f, 0.15f});
+      r.text("GATILHO: COMPRAR (2 CLIQUES CONFIRMA) OU EQUIPAR", W(0, 0.28f, kMenuZ),
+             0.044f, {0.65f, 0.72f, 0.80f});
+      r.text("B/Y: CANCELAR/VOLTAR - MOEDAS SO JOGANDO, SEM DINHEIRO REAL",
+             W(0, 0.19f, kMenuZ), 0.044f, {0.65f, 0.72f, 0.80f});
     }
     if (game.mode == kTeamSelect) {
       r.box(W(0, 1.02f, kMenuZ - 0.03f), {2.15f, 1.95f, 0.03f}, {0.04f, 0.08f, 0.13f});
