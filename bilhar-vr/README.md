@@ -162,7 +162,7 @@ g++ -std=c++17 -I app/src/main/cpp tests/bilhar_test.cpp -o /tmp/bilhar_test
 - `tests/bilhar_test.cpp` — testes de física/regras/loja/economia/save.
 - `tools/build-apk.sh` — build do APK sem Gradle.
 
-Package `com.rtzd.bilhar.vr`, versão 0.2.0 (versionCode 2), com a
+Package `com.rtzd.bilhar.vr`, versão 0.2.1 (versionCode 3), com a
 loja interna. Ainda não testado num
 headset de verdade: altura da mesa, sensação da tacada, zoom,
 passthrough e descoberta na rede aguardam o teste nos dois Quest.
