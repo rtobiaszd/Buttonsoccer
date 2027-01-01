@@ -254,3 +254,14 @@ quarteirão urbano na Urbana, planeta com anel na Espacial e troféu ao lado
 da mesa), carregados dos assets do APK com fallback para o visual
 procedural. Fonte, licença e arquivos em `CREDITS.md`; conversão com
 `tools/convert-models.py`. APK v0.9.0/versionCode 13.
+
+## Direção visual estádio noturno (v0.10.0)
+
+Arena Brasil vira estádio noturno: céu de fim de tarde com nuvens, torcida
+low-poly pulando na arquibancada (~180, versão leve viável no Quest),
+refletores com feixes e halo (bloom leve sem pós-processo), gramado
+sintético levemente molhado com reflexo e microtextura, chuva leve,
+botões com jogador em miniatura (uniforme, calção, chuteiras) sobre a
+base, sombras translúcidas, rastro no botão rápido e partículas de grama
+no chute forte. Sem gotas na lente (atrapalharia a visão).
+APK v0.10.0/versionCode 14.

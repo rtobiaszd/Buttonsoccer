@@ -94,11 +94,11 @@ class Renderer {
         "  gl_Position = uViewProj * uModel * vec4(aPos,1.0); }\n",
         "#version 300 es\n"
         "precision mediump float;\n"
-        "in vec3 vNormal; uniform vec3 uColor; uniform float uGamma; out vec4 oColor;\n"
+        "in vec3 vNormal; uniform vec3 uColor; uniform float uGamma; uniform float uAlpha; out vec4 oColor;\n"
         "void main(){ vec3 n = normalize(vNormal);\n"
         "  float diff = max(dot(n, normalize(vec3(0.35,0.85,0.4))), 0.0);\n"
         "  vec3 c = uColor * (0.42 + 0.68 * diff);\n"
-        "  oColor = vec4(pow(c, vec3(uGamma)), 1.0); }\n");
+        "  oColor = vec4(pow(c, vec3(uGamma)), uAlpha); }\n");
     textProgram_ = makeProgram(
         "#version 300 es\n"
         "layout(location=0) in vec3 aPos;\n"
@@ -151,6 +151,7 @@ class Renderer {
     glUniformMatrix4fv(glGetUniformLocation(program_, "uViewProj"), 1, GL_FALSE, viewProj_.m);
     glUniform3f(glGetUniformLocation(program_, "uColor"), color.r, color.g, color.b);
     glUniform1f(glGetUniformLocation(program_, "uGamma"), gamma_);
+    glUniform1f(glGetUniformLocation(program_, "uAlpha"), alpha_);
     glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (void*)0);
@@ -175,6 +176,33 @@ class Renderer {
   void sphere(Vec3 pos, float diameter, Color c) { draw(sphere_, matCompose(pos, 0, {diameter, diameter, diameter}), c); }
   void ring(Vec3 pos, float diameter, Color c) { draw(ring_, matCompose(pos, 0, {diameter, 1, diameter}), c); }
   void beam(Vec3 a, Vec3 b, float thickness, Color c) { draw(box_, matBeam(a, b, thickness), c); }
+  void ellipsoid(Vec3 pos, Vec3 scale, Color c) { draw(sphere_, matCompose(pos, 0, scale), c); }
+  // Variantes translucidas leves (feixes de luz, reflexos, rastros, chuva):
+  // blend aditivo opcional, sem escrever profundidade. Sem pos-processo.
+  void alphaBox(Vec3 pos, Vec3 scale, Color c, float alpha, bool additive = true, float rotY = 0) {
+    beginAlpha(alpha, additive); box(pos, scale, c, rotY); endAlpha();
+  }
+  void alphaDisc(Vec3 pos, float diameter, float height, Color c, float alpha, bool additive = true) {
+    beginAlpha(alpha, additive); disc(pos, diameter, height, c); endAlpha();
+  }
+  void alphaSphere(Vec3 pos, Vec3 scale, Color c, float alpha, bool additive = true) {
+    beginAlpha(alpha, additive); ellipsoid(pos, scale, c); endAlpha();
+  }
+  void alphaBeam(Vec3 a, Vec3 b, float thickness, Color c, float alpha, bool additive = true) {
+    beginAlpha(alpha, additive); beam(a, b, thickness, c); endAlpha();
+  }
+
+  void beginAlpha(float alpha, bool additive) {
+    alpha_ = alpha;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+  }
+  void endAlpha() {
+    alpha_ = 1.0f;
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+  }
 
   // Texto plano voltado para +z, centrado em `center`. charH = altura da letra (m).
   void text(const std::string& s, Vec3 center, float charH, Color c) {
@@ -323,6 +351,7 @@ class Renderer {
   Mesh box_, cyl_, sphere_, ring_, button_, disc_;
   Mat4 viewProj_ = matIdentity();
   float gamma_ = 1.0f;
+  float alpha_ = 1.0f;
 
   static GLuint compile(GLenum type, const char* src) {
     GLuint sh = glCreateShader(type);

@@ -68,6 +68,7 @@ struct Game {
   float goalAnim = 0;       // 1 -> 0 apos o gol
   int goalSide = 0;         // time que sofreu (rede que balanca)
   float scorePulse = 0;
+  float fxTime = 0;  // relogio visual (torcida, chuva, brilhos)
   struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size; Color color; float grav = 1.0f; };
   struct RingFx { float x, z, age, strength; };
   std::vector<Particle> particles;
@@ -352,13 +353,16 @@ struct Game {
         pt.vy = 0.5f + std::fabs(u(rng)) * (0.6f + im.strength);
         pt.maxLife = pt.life = 0.35f + std::fabs(u(rng)) * 0.3f;
         pt.size = 0.008f + im.strength * 0.008f;
-        pt.color = im.ball ? Color{0.98f,0.85f,0.2f} : Color{0.9f,0.93f,0.97f};
+        pt.color = im.strength > 0.55f && i % 2 == 0
+                       ? Color{0.25f,0.75f,0.30f}  // grama arrancada no chute forte
+                       : im.ball ? Color{0.98f,0.85f,0.2f} : Color{0.9f,0.93f,0.97f};
         particles.push_back(pt);
       }
     }
     if (particles.size() > 420) particles.erase(particles.begin(), particles.begin() + (particles.size() - 420));
   }
   void updateFx(float dt) {
+    fxTime += dt;
     if (goalAnim > 0) goalAnim = std::max(0.0f, goalAnim - dt / 1.7f);
     if (scorePulse > 0) scorePulse = std::max(0.0f, scorePulse - dt / 0.9f);
     if (impactSoundCooldown > 0) impactSoundCooldown -= dt;
@@ -1273,12 +1277,63 @@ struct App {
              {0.25f, 0.27f, 0.30f});
       r.sphere(W(2.18f, 2.74f, -2.9f), 0.16f, {1.0f, 0.92f, 0.65f});
     } else {  // BRASIL: estadio generico verde/amarelo/azul, sem escudos
-      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.06f, 0.30f, 0.14f});
-      r.box(W(0, 1.9f, -3.85f), {8, 1.6f, 0.1f}, {0.10f, 0.35f, 0.75f});  // ceu
-      r.sphere(W(2.6f, 2.55f, -3.72f), 0.42f, {0.98f, 0.85f, 0.25f});      // sol
-      for (int i = 0; i < 5; i++)  // nuvens
-        r.sphere(W(-2.7f + i * 1.25f, 2.45f + (i % 2) * 0.22f, -3.70f),
-                 0.34f, {0.95f, 0.97f, 1.0f});
+      // Estadio noturno: ceu de fim de tarde em faixas (laranja -> roxo),
+      // nuvens translucidas e lua; refletores acesos com feixe e bloom leve
+      // (halo aditivo, sem pos-processo p/ manter o frame rate do Quest).
+      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.03f, 0.16f, 0.08f});
+      r.box(W(0, 1.15f, -3.90f), {9, 0.7f, 0.1f}, {0.85f, 0.42f, 0.18f});
+      r.box(W(0, 1.85f, -3.92f), {9, 0.75f, 0.1f}, {0.45f, 0.25f, 0.45f});
+      r.box(W(0, 2.65f, -3.94f), {9, 0.9f, 0.1f}, {0.10f, 0.12f, 0.35f});
+      r.alphaSphere(W(-2.55f, 2.75f, -3.80f), {0.30f, 0.30f, 0.10f},
+                    {0.95f, 0.93f, 0.85f}, 0.85f);
+      for (int i = 0; i < 6; i++)  // nuvens do entardecer
+        r.alphaSphere(W(-3.0f + i * 1.2f, 2.30f + (i % 2) * 0.28f, -3.78f),
+                      {0.85f, 0.20f, 0.12f},
+                      i % 2 ? Color{0.98f, 0.62f, 0.45f}
+                            : Color{0.55f, 0.42f, 0.62f},
+                      0.45f, false);
+      // Torcida low-poly na arquibancada (anel eliptico, ~180 torcedores
+      // pulando; versao leve do "instanciado" viavel no Quest).
+      {
+        const Color kCrowd[6] = {{0.95f,0.80f,0.12f},{0.10f,0.55f,0.25f},
+            {0.12f,0.35f,0.85f},{0.95f,0.95f,0.95f},{0.85f,0.25f,0.20f},
+            {0.20f,0.75f,0.75f}};
+        for (int row = 0; row < 3; row++)
+          for (int i = 0; i < 72; i++) {
+            float a = i / 72.0f * 6.28318f;
+            float x = std::cos(a) * (2.95f + row * 0.30f);
+            float z = kTableZ + std::sin(a) * (2.10f + row * 0.26f);
+            if (z > 0.30f) continue;  // nao tapa a vista do jogador
+            float bob = std::fabs(std::sin(game.fxTime * 3.2f + i * 1.7f +
+                                           row)) * 0.035f;
+            Color c = kCrowd[(i + row * 2) % 6];
+            r.box(W(x, 0.82f + row * 0.36f + bob, z), {0.085f, 0.13f, 0.06f}, c);
+            r.sphere(W(x, 0.93f + row * 0.36f + bob, z), 0.055f,
+                     {0.85f, 0.65f, 0.50f});
+          }
+      }
+      // Refletores nos cantos: torre, halo (bloom leve) e feixe ate a mesa
+      for (float sx : {-3.35f, 3.35f})
+        for (float sz : {-3.55f, 0.75f}) {
+          r.cyl(W(sx, 1.45f, sz), {0.07f, 2.9f, 0.07f}, {0.22f, 0.24f, 0.28f});
+          r.box(W(sx, 2.98f, sz), {0.55f, 0.30f, 0.08f}, {0.12f, 0.13f, 0.16f});
+          for (int lx = 0; lx < 3; lx++)
+            r.sphere(W(sx - 0.16f + lx * 0.16f, 2.98f, sz + (sz < kTableZ ? 0.06f : -0.06f)),
+                     0.085f, {1.0f, 0.96f, 0.82f});
+          r.alphaSphere(W(sx, 2.98f, sz), {0.85f, 0.55f, 0.30f},
+                        {1.0f, 0.92f, 0.65f}, 0.20f);
+          r.alphaBeam(W(sx, 2.95f, sz),
+                      W(sx * 0.22f, kTableY, kTableZ + (sz - kTableZ) * 0.25f),
+                      0.55f, {1.0f, 0.93f, 0.70f}, 0.055f);
+        }
+      // Chuva leve opcional da arena (fios translucidos, sem gotas na lente)
+      for (int i = 0; i < 70; i++) {
+        float x = -2.6f + pseudo(i + 2100) * 5.2f;
+        float z = -3.2f + pseudo(i + 2200) * 3.6f;
+        float y = 2.9f - std::fmod(game.fxTime * 1.9f + pseudo(i + 2300) * 2.9f, 2.9f);
+        r.alphaBeam(W(x, y, z), W(x + 0.02f, y - 0.14f, z),
+                    0.004f, {0.75f, 0.85f, 1.0f}, 0.28f, false);
+      }
       if (modelStadium.loaded) {
         // Estadio CC0 ao redor da mesa: gramado no piso, arquibancadas
         // e refletores do modelo. Base abaixo do piso p/ gramado em y=0.
@@ -1383,6 +1438,27 @@ struct App {
             {fb::Field::kHalfWidth * 2 + 0.10f, 0.010f, fb::Field::kHalfLength * 2 / 10.0f + 0.002f},
             grass);
     }
+    // Gramado sintetico levemente molhado: brilho dos refletores em faixas
+    // translucidas + microtextura de fios (pontos deterministicos leves).
+    r.alphaBox(W(0, kTableY + 0.0105f, kTableZ),
+               {fb::Field::kHalfWidth * 2 + 0.08f, 0.002f,
+                fb::Field::kHalfLength * 2 + 0.08f},
+               {0.55f, 0.75f, 0.85f}, 0.07f);
+    for (float sx : {-0.55f, 0.55f})
+      r.alphaBox(W(sx, kTableY + 0.0115f, kTableZ), {0.16f, 0.002f, 2.45f},
+                 {1.0f, 0.93f, 0.70f}, 0.10f);
+    for (int i = 0; i < 130; i++) {
+      float gx = -fb::Field::kHalfWidth +
+                 std::fmod(std::sin(i * 127.1f) * 43758.5453f, 1.0f) *
+                     fb::Field::kHalfWidth * 2;
+      float gz = -fb::Field::kHalfLength +
+                 std::fmod(std::sin(i * 311.7f) * 12543.123f, 1.0f) *
+                     fb::Field::kHalfLength * 2;
+      if (gx < -fb::Field::kHalfWidth) gx += fb::Field::kHalfWidth * 2;
+      if (gz < -fb::Field::kHalfLength) gz += fb::Field::kHalfLength * 2;
+      r.box(W(gx, kTableY + 0.011f, kTableZ + gz), {0.012f, 0.003f, 0.012f},
+            i % 2 ? Color{0.16f, 0.62f, 0.28f} : Color{0.03f, 0.32f, 0.14f});
+    }
     for (float sx : {-tableW * 0.42f, tableW * 0.42f})
       for (float sz : {-tableL * 0.42f, tableL * 0.42f})
         r.box(W(sx, kTableY / 2 - 0.04f, kTableZ + sz), {0.10f, kTableY - 0.08f, 0.10f},
@@ -1454,7 +1530,21 @@ struct App {
       Vec3 p = physToWorld(game.renderX[i], game.renderZ[i], kTableY);
       // Sombra simples sob a peca
       float shadowD = b.isGk ? fb::kGkHalfW * 2.3f : b.r * 2.25f;
-      r.disc({p.x + 0.012f, p.y + 0.010f, p.z + 0.012f}, shadowD, 0.003f, {0.03f, 0.16f, 0.07f});
+      r.alphaDisc({p.x + 0.014f, p.y + 0.010f, p.z + 0.014f}, shadowD, 0.003f,
+                  {0.01f, 0.05f, 0.03f}, 0.42f, false);
+      // Rastro de movimento no botao/bola rapido (feixe translucido atras)
+      {
+        float sp = std::hypot(b.vx, b.vz);
+        if (sp > 0.55f) {
+          Vec3 tail = physToWorld(game.renderX[i] - b.vx / sp * 0.16f,
+                                  game.renderZ[i] - b.vz / sp * 0.16f,
+                                  kTableY + 0.030f);
+          r.alphaBeam({p.x, p.y + 0.030f, p.z}, tail, b.r * 0.9f,
+                      b.isBall ? Color{0.98f, 0.85f, 0.25f}
+                               : Color{0.85f, 0.90f, 1.0f},
+                      std::min(0.30f, sp * 0.10f));
+        }
+      }
       if (b.isBall) {
         // Disco achatado amarelo com bisel e faixa branca (gira no plano)
         r.disc({p.x, p.y + 0.016f, p.z}, b.r * 2, 0.014f, {0.98f, 0.80f, 0.10f}, b.angle);
@@ -1499,6 +1589,15 @@ struct App {
         r.box({p.x, p.y + 0.053f, p.z}, {fb::kGkHalfW * 2.02f, 0.008f, fb::kGkHalfD * 1.2f}, trim, flip);
         r.box({p.x, p.y + 0.030f, p.z}, {fb::kGkHalfW * 0.35f, 0.044f, fb::kGkHalfD * 2.05f}, dark, flip);
         r.textFlat("1", {p.x, p.y + 0.058f, p.z}, 0.045f, {0.10f, 0.10f, 0.12f}, flip);
+        {  // goleiro em miniatura sobre o bloco, bracos abertos
+          float by = p.y + 0.058f;
+          r.box({p.x, by + 0.034f, p.z}, {0.062f, 0.046f, 0.034f}, kit.prim);
+          for (float lx : {-0.062f, 0.062f})
+            r.beam({p.x + lx * 0.45f, by + 0.050f, p.z},
+                   {p.x + lx, by + 0.030f, p.z}, 0.012f, kit.prim);
+          r.sphere({p.x, by + 0.072f, p.z}, 0.036f, {0.88f, 0.68f, 0.52f});
+          r.disc({p.x, by + 0.086f, p.z}, 0.038f, 0.010f, {0.12f, 0.09f, 0.07f});
+        }
       } else {
         if (box == 1) {  // CAIXA BAIRRO: borda colorida grossa
           r.disc({p.x, p.y + 0.011f, p.z}, b.r * 2.22f, 0.010f, boxCol);
@@ -1540,6 +1639,36 @@ struct App {
         snprintf(num, sizeof(num), "%d", b.number);
         r.textFlat(num, {p.x, p.y + 0.051f, p.z}, b.number >= 10 ? 0.034f : 0.042f,
                    {0.97f, 0.97f, 0.97f}, flip);
+        // Jogador em miniatura sobre a base: chuteiras, calcao, camisa do
+        // time (tecido), bracos e cabeca; plastico com micro imperfeicoes.
+        {
+          float face = b.team == fb::kPlayer ? 1.0f : -1.0f;
+          if (game.isGuest()) face = -face;
+          float by = p.y + 0.052f;
+          for (float lx : {-0.016f, 0.016f}) {
+            r.box({p.x + lx, by + 0.004f, p.z + face * 0.010f},
+                  {0.016f, 0.008f, 0.034f}, {0.08f, 0.08f, 0.10f});  // chuteira
+            r.box({p.x + lx, by + 0.020f, p.z}, {0.015f, 0.026f, 0.016f},
+                  {0.88f, 0.68f, 0.52f});  // perna/meiao
+          }
+          r.box({p.x, by + 0.040f, p.z}, {0.052f, 0.020f, 0.030f},
+                kit.sec);  // calcao
+          r.box({p.x, by + 0.068f, p.z}, {0.058f, 0.040f, 0.032f},
+                kit.prim);  // camisa
+          for (float lx : {-0.040f, 0.040f})
+            r.beam({p.x + lx * 0.7f, by + 0.082f, p.z},
+                   {p.x + lx, by + 0.048f, p.z + face * 0.008f}, 0.011f,
+                   kit.prim);  // braco/manga
+          r.sphere({p.x, by + 0.102f, p.z}, 0.034f, {0.88f, 0.68f, 0.52f});
+          r.disc({p.x, by + 0.116f, p.z}, 0.036f, 0.010f,
+                 {0.12f, 0.09f, 0.07f});  // cabelo
+          for (int k = 0; k < 3; k++) {  // riscos/poeira no plastico
+            float a = b.id * 2.39f + k * 2.1f;
+            r.sphere({p.x + std::cos(a) * b.r * 0.82f, p.y + 0.040f,
+                      p.z + std::sin(a) * b.r * 0.82f},
+                     0.006f, {dark.r * 0.7f, dark.g * 0.7f, dark.b * 0.7f});
+          }
+        }
         if (box == 3)  // selo/gema da caixa lenda
           r.sphere({p.x + b.r * 0.62f, p.y + 0.052f, p.z - b.r * 0.62f}, 0.016f,
                    {0.75f, 0.35f, 0.98f});
@@ -1604,6 +1733,8 @@ struct App {
     r.beginFrame(matMul(baseViewProj, panelMatrix()));  // paineis na frente
     // HUD limpa no alto, fixa (fora do menu/ajuda, que tem painel proprio).
     if (game.mode != kMenu && game.mode != kHelp) {
+    r.alphaBox(W(0, 2.04f, -3.33f), {2.55f, 0.68f, 0.02f},
+               {0.25f, 0.75f, 0.85f}, 0.14f);  // bloom leve do placar
     r.box(W(0, 2.04f, -3.30f), {2.30f, 0.52f, 0.04f}, {0.04f, 0.08f, 0.13f});
     r.text("FUTEBOL DE BOTAO VR", W(-0.62f, 2.20f, -3.27f), 0.075f, {0.18f, 0.83f, 0.75f});
     {

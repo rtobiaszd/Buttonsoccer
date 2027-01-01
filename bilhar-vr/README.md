@@ -207,3 +207,11 @@ equipado da loja por cima, e há um troféu CC0 no canto da sala. Sem o
 asset, a mesa procedural original é usada (fallback). Fonte, licença e
 arquivos em `CREDITS.md`; conversão com `tools/convert-models.py`.
 APK v0.6.0/versionCode 7.
+
+## Direção visual salão luz quente (v0.7.0)
+
+Plateia discreta no salão, feixe suave e halo (bloom leve) da luminária,
+talco flutuando no ar, feltro levemente encerado com reflexo das bolas,
+brilho especular e micro imperfeições nas bolas, sombra do taco, anéis no
+cabo, pó de giz no impacto, rastro na bola rápida e bloom leve na branca.
+Sem distorção de lente (conforto no headset). APK v0.7.0/versionCode 8.

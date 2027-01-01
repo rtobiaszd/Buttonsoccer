@@ -73,6 +73,7 @@ struct Game {
   std::vector<Particle> particles;
   std::vector<RingFx> rings;
   float pocketAnim = 0;
+  float fxTime = 0;  // relogio visual (talco no ar, plateia)
   float renderX[16], renderZ[16];
   bool renderActive[16];
   std::mt19937 rng{std::random_device{}()};
@@ -178,7 +179,8 @@ struct Game {
       float a = ang(rng), s = spd(rng) * std::min(1.6f, strength);
       particles.push_back({x, kTableY + 0.03f, z, std::cos(a) * s, 0.55f + s,
                            std::sin(a) * s, 0, 0.45f, 0.008f,
-                           {0.98f, 0.90f, 0.55f}});
+                           i % 2 ? Color{0.80f, 0.88f, 1.0f}   // po de giz
+                                  : Color{0.98f, 0.90f, 0.55f}});
     }
   }
   // Efeito de encacapar equipado na loja muda as particulas de verdade:
@@ -452,6 +454,7 @@ struct Game {
     double now = nowSec();
     updateNet(now);
     // Animacoes
+    fxTime += dt;
     pocketAnim = std::max(0.0f, pocketAnim - dt * 1.4f);
     for (auto& p : particles) {
       p.life += dt;
@@ -900,6 +903,43 @@ struct App {
         r.disc(W(0, 2.31f, kTableZ + lz), 0.44f, 0.05f, {0.98f, 0.82f, 0.45f});
         r.sphere(W(0, 2.27f, kTableZ + lz), 0.11f, {1.0f, 0.92f, 0.68f});
       }
+      // Plateia discreta do salao: fileiras laterais/fundo, tons escuros,
+      // balanco leve (baixo poly, sem tapar a mesa).
+      {
+        const Color kSuit[4] = {{0.16f,0.16f,0.22f},{0.22f,0.18f,0.16f},
+                                {0.14f,0.22f,0.20f},{0.28f,0.22f,0.28f}};
+        for (int i = 0; i < 26; i++) {
+          float x = -3.1f + i * 0.25f;
+          if (std::fabs(x) < 1.15f) continue;
+          float bob = std::sin(game.fxTime * 1.6f + i * 2.3f) * 0.012f;
+          r.box(W(x, 0.78f + bob, -3.45f), {0.17f, 0.42f, 0.14f}, kSuit[i % 4]);
+          r.sphere(W(x, 1.08f + bob, -3.45f), 0.11f, {0.80f, 0.62f, 0.48f});
+        }
+        for (float sx : {-2.85f, 2.85f})
+          for (int i = 0; i < 7; i++) {
+            float bob = std::sin(game.fxTime * 1.4f + i * 1.9f + sx) * 0.010f;
+            r.box(W(sx, 0.78f + bob, -2.9f + i * 0.42f),
+                  {0.17f, 0.42f, 0.14f}, kSuit[(i + (sx > 0 ? 1 : 0)) % 4]);
+            r.sphere(W(sx, 1.08f + bob, -2.9f + i * 0.42f), 0.11f,
+                     {0.80f, 0.62f, 0.48f});
+          }
+      }
+      // Feixe suave e halo (bloom leve) da luminaria + talco no ar
+      for (float lz : {-0.85f, 0.0f, 0.85f}) {
+        r.alphaSphere(W(0, 2.30f, kTableZ + lz), {0.62f, 0.34f, 0.62f},
+                      {1.0f, 0.85f, 0.55f}, 0.16f);
+        r.alphaBeam(W(0, 2.28f, kTableZ + lz), W(0, kTableY + 0.02f, kTableZ + lz),
+                    0.85f, {1.0f, 0.85f, 0.55f}, 0.045f);
+      }
+      for (int i = 0; i < 42; i++) {
+        float mx = std::sin(i * 127.1f) * 43758.5453f;
+        mx = (mx - std::floor(mx) - 0.5f) * 1.7f;
+        float mz = std::sin(i * 311.7f) * 12543.123f;
+        mz = kTableZ + (mz - std::floor(mz) - 0.5f) * 2.7f;
+        float my = 1.05f + std::fmod(i * 0.37f + game.fxTime * 0.03f, 1.15f);
+        r.alphaSphere(W(mx + std::sin(game.fxTime * 0.5f + i) * 0.03f, my, mz),
+                      {0.012f, 0.012f, 0.012f}, {0.95f, 0.92f, 0.85f}, 0.35f);
+      }
       // Trofeu CC0 no canto da sala
       if (modelTrophy.loaded)
         r.drawModel(modelTrophy,
@@ -1031,6 +1071,10 @@ struct App {
               fx * 3.14f);
       }
     }
+    // Feltro levemente encerado: reflexo quente da luminaria no centro
+    r.alphaBox(W(0, kTableY + 0.0075f, kTableZ),
+               {bv::kHalfW * 1.25f, 0.002f, bv::kHalfL * 1.45f},
+               {1.0f, 0.88f, 0.60f}, 0.08f);
     // Tabelas (almofadas) e moldura de madeira
     float cushionY = kTableY + 0.022f;
     for (float sx : {-1.0f, 1.0f}) {
@@ -1161,10 +1205,19 @@ struct App {
       auto& b = game.match.table.balls[i];
       if (!game.renderActive[i]) continue;
       Vec3 pos = physToWorld(game.renderX[i], game.renderZ[i], kTableY + bv::kBallR);
-      // Sombra
-      r.disc(physToWorld(game.renderX[i] + 0.012f, game.renderZ[i] + 0.012f,
-                         kTableY + 0.007f),
-             bv::kBallR * 2.15f, 0.003f, {0.02f, 0.10f, 0.05f});
+      // Sombra translucida + reflexo da bola no feltro encerado
+      r.alphaDisc(physToWorld(game.renderX[i] + 0.012f, game.renderZ[i] + 0.012f,
+                              kTableY + 0.007f),
+                  bv::kBallR * 2.2f, 0.003f, {0.01f, 0.04f, 0.03f}, 0.45f, false);
+      // Rastro na bola rapida
+      if (b.speed() > 0.7f) {
+        float sp = b.speed();
+        Vec3 tail = physToWorld(game.renderX[i] - b.vx / sp * 0.14f,
+                                game.renderZ[i] - b.vz / sp * 0.14f,
+                                kTableY + bv::kBallR);
+        r.alphaBeam(pos, tail, bv::kBallR * 0.9f, {0.95f, 0.95f, 0.95f},
+                    std::min(0.28f, sp * 0.08f));
+      }
       // Acabamento das bolas equipado na loja (classicas/perola/neon/ouro).
       int finish = game.prog.equippedVariant(bv::kCatBalls);
       bv::RGB c = bv::ballFinishColor(
@@ -1184,6 +1237,22 @@ struct App {
                    Vec3{pos.x, pos.y + bv::kBallR * 0.95f, pos.z},
                    bv::kBallR * 0.85f, {0.08f, 0.08f, 0.10f}, flip);
       }
+      // Reflexo colorido no feltro + brilho especular (resina/marfim) e
+      // micro imperfeicao de acabamento; bloom leve na branca.
+      r.alphaDisc(physToWorld(game.renderX[i], game.renderZ[i] - 0.010f,
+                              kTableY + 0.0085f),
+                  bv::kBallR * 1.7f, 0.002f, col, 0.16f);
+      r.sphere(Vec3{pos.x - bv::kBallR * 0.38f, pos.y + bv::kBallR * 0.62f,
+                    pos.z - bv::kBallR * 0.30f},
+               bv::kBallR * 0.34f, {1.0f, 1.0f, 1.0f});
+      r.sphere(Vec3{pos.x + bv::kBallR * 0.55f, pos.y + bv::kBallR * 0.25f,
+                    pos.z + bv::kBallR * 0.45f},
+               bv::kBallR * 0.16f,
+               {col.r * 0.75f, col.g * 0.75f, col.b * 0.75f});
+      if (b.id == 0)
+        r.alphaSphere(pos, {bv::kBallR * 3.0f, bv::kBallR * 3.0f,
+                            bv::kBallR * 3.0f},
+                      {1.0f, 0.95f, 0.85f}, 0.13f);
       if (b.id == 0)  // ponto de mira na branca
         r.disc(Vec3{pos.x, pos.y + bv::kBallR * 0.95f, pos.z}, 0.008f, 0.003f,
                {0.85f, 0.15f, 0.15f});
@@ -1212,8 +1281,16 @@ struct App {
     bv::RGB mc = bv::kCueMaterials[game.prog.equipped].color;
     Color cueCol{mc.r, mc.g, mc.b};
     Vec3 mid = tip + (butt - tip) * 0.45f;
+    // Sombra do taco no feltro
+    r.alphaBeam(Vec3{tip.x + 0.02f, kTableY + 0.009f + yOffset, tip.z + 0.02f},
+                Vec3{butt.x + 0.02f, kTableY + 0.009f + yOffset, butt.z + 0.02f},
+                0.020f, {0.01f, 0.04f, 0.03f}, 0.35f, false);
     r.beam(tip, mid, 0.016f, {0.88f, 0.76f, 0.55f});          // ponta clara
     r.beam(mid, butt, 0.026f, cueCol);                        // cabo no material
+    for (int k = 1; k <= 3; k++) {  // aneis de acabamento do cabo
+      Vec3 rp = mid + (butt - mid) * (k * 0.22f);
+      r.sphere(rp, 0.030f, {0.85f, 0.68f, 0.30f});
+    }
     {
       const bv::ShopItem* chalk = game.prog.equippedItem(bv::kCatChalk);
       Color tipCol = chalk ? Color{chalk->color.r, chalk->color.g, chalk->color.b}
