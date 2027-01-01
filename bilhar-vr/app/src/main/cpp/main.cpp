@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "bilhar.hpp"
+#include "camera.hpp"
 #include "shop.hpp"
 #include "net.hpp"
 #include "render.hpp"
@@ -37,7 +38,7 @@ double nowSec() {
   return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
 }
 
-enum Screen { kMenu, kPlay, kShop };
+enum Screen { kMenu, kPlay, kShop, kHelp };
 enum Role { kSolo, kVsAi, kHost, kGuest };
 enum Phase { kAim, kMoving, kAiWait, kOver };
 
@@ -500,11 +501,11 @@ struct HandInput {
   bool gripPressed = false, primaryPressed = false, secondaryPressed = false;
   bool thumbPressed = false;
   float triggerValue = 0;
-  float thumbX = 0, thumbY = 0;
+  float thumbX = 0, thumbY = 0;  // X gira mesa (efeito na tacada), Y zoom
 };
 
 constexpr float kMenuZ = -2.05f;
-constexpr float kMenuW = 1.45f, kMenuH = 0.155f;
+constexpr float kMenuW = 1.55f, kMenuH = 0.145f;
 
 struct App {
   Game game;
@@ -516,27 +517,33 @@ struct App {
   std::string shopConfirmId;
   int hoverShopTab = -1, hoverShopItem = -1;
   float zoom = 1.0f, zoomTarget = 1.0f;
+  orbitcam::OrbitCam orbit;           // giro ao redor da mesa (vista local)
+  Mat4 baseViewProj = matIdentity();  // proj*view do olho, sem zoom/giro
   bool passthroughAvailable = false;
   bool mixedReality = false;
 
   struct MenuItem { std::string label; int action; float y; };
-  // action: 0..3 modo vs IA/treino, 4 criar sala, 5 entrar, 6 loja, 7 VR/MR, 8 tipo sala
+  // action: 0..3 modo vs IA/treino, 4 criar, 5 entrar, 6 loja, 7 VR/MR, 8 tipo sala, 9 giro, 10 ajuda
   std::vector<MenuItem> menuItems() const {
     std::vector<MenuItem> items;
-    float y = 1.86f;
+    float y = 1.84f;
     auto add = [&](const std::string& label, int action) {
       items.push_back({label, action, y});
-      y -= 0.175f;
+      y -= 0.155f;
     };
-    add("SINUCA BRASILEIRA VS IA", 0);
-    add("POOL 8-BALL VS IA", 1);
-    add("CARAMBOLA 3 TABELAS VS IA", 2);
-    add("TREINO LIVRE", 3);
-    add(std::string("TIPO DA SALA: ") + bv::modeName(game.gameMode), 8);
-    add("CRIAR SALA (2 JOGADORES)", 4);
-    add("ENTRAR NA SALA", 5);
-    add("LOJA", 6);
-    add(mixedReality ? "MODO: REALIDADE MISTA" : "MODO: VR COMPLETO", 7);
+    add("JOGAR: SINUCA BRASILEIRA", 0);
+    add("JOGAR: POOL 8-BALL", 1);
+    add("JOGAR: CARAMBOLA 3 TABELAS", 2);
+    add("JOGAR: TREINO LIVRE", 3);
+    add(std::string("SALA 2P: TIPO [") + bv::modeName(game.gameMode) + "]", 8);
+    add("SALA 2P: CRIAR SALA", 4);
+    add("SALA 2P: ENTRAR NA SALA", 5);
+    add("LOJA DE TACOS E ITENS", 6);
+    add(orbit.snap ? "GIRO DA MESA: [45 GRAUS]" : "GIRO DA MESA: [SUAVE]", 9);
+    add(!passthroughAvailable ? "REALIDADE MISTA: INDISPONIVEL"
+        : mixedReality ? "REALIDADE MISTA: [LIGADA]"
+                       : "REALIDADE MISTA: [DESLIGADA]", 7);
+    add("AJUDA: CONTROLES", 10);
     return items;
   }
 
@@ -550,7 +557,8 @@ struct App {
     if (t < 0) return false;
     float wx = ray.origin.x + ray.dir.x * t;
     float wz = ray.origin.z + ray.dir.z * t;
-    float vx = wx / zoom, vz = (wz - kTableZ) / zoom;
+    float vx, vz;
+    orbitcam::screenToTable(orbit.yaw, zoom, wx, wz - kTableZ, vx, vz);
     if (game.isGuest()) { vx = -vx; vz = -vz; }
     outX = vx; outZ = vz;
     return true;
@@ -559,8 +567,8 @@ struct App {
     if (std::fabs(ray.dir.z) < 1e-6f) return false;
     float t = (kMenuZ - ray.origin.z) / ray.dir.z;
     if (t < 0) return false;
-    outX = (ray.origin.x + ray.dir.x * t) / zoom;
-    outY = kTableY + (ray.origin.y + ray.dir.y * t - kTableY) / zoom;
+    outX = ray.origin.x + ray.dir.x * t;
+    outY = ray.origin.y + ray.dir.y * t;
     return true;
   }
 
@@ -569,16 +577,50 @@ struct App {
   static constexpr float kShopTabY = 1.66f;
   static float shopRowY(int i) { return 1.48f - i * 0.135f; }
 
+  Mat4 tableMatrix() const {
+    Vec3 center{0, yOffset + kTableY, kTableZ};
+    Mat4 toC = matIdentity(), fromC = matIdentity();
+    toC.m[12] = center.x; toC.m[13] = center.y; toC.m[14] = center.z;
+    fromC.m[12] = -center.x; fromC.m[13] = -center.y; fromC.m[14] = -center.z;
+    Mat4 rotScale = matCompose({0, 0, 0}, orbit.yaw, {zoom, zoom, zoom});
+    return matMul(matMul(toC, rotScale), fromC);
+  }
+  // Paineis/HUD fixos: sem zoom nem giro, nunca tapam a mesa.
+  Mat4 panelMatrix() const { return matIdentity(); }
+  void fitText(Renderer& r, const std::string& str, Vec3 center, float maxW,
+               float charH, Color col) const {
+    float w = (float)str.size() * charH * 0.8f;
+    if (w > maxW && w > 0) charH *= maxW / w;
+    r.text(str, center, charH, col);
+  }
+  Vec3 tablePointToScreen(Vec3 q) const {
+    float sx, sz;
+    orbitcam::tableToScreen(orbit.yaw, zoom, q.x, q.z - kTableZ, sx, sz);
+    return {sx, kTableY + yOffset + (q.y - (kTableY + yOffset)) * zoom,
+            kTableZ + sz};
+  }
+
   void handleInput(const HandInput hands[2], float dt) {
     hoverButton = -1;
     hoverShopTab = -1;
     hoverShopItem = -1;
+    // Analogico: cima/baixo zoom; esquerda/direita gira ao redor da mesa
+    // (durante a tacada, esquerda/direita vira efeito e o giro congela).
+    // Clique no analogico volta a vista original.
+    float orbitAxis = 0;
     for (int h = 0; h < 2; h++) {
       float axis = hands[h].thumbY;
       if (std::fabs(axis) > 0.35f && !game.aiming)
         zoomTarget = bv::clampZoom(zoomTarget + axis * dt * 0.8f);
-      if (hands[h].thumbPressed) zoomTarget = 1.0f;
+      if (std::fabs(hands[h].thumbX) > std::fabs(orbitAxis))
+        orbitAxis = hands[h].thumbX;
+      if (hands[h].thumbPressed) {
+        zoomTarget = 1.0f;
+        orbit.reset();
+        game.message = "VISTA ORIGINAL";
+      }
     }
+    orbit.update(orbitAxis, dt, game.aiming);
     zoom += (zoomTarget - zoom) * std::min(1.0f, dt * 5.0f);
 
     for (int h = 0; h < 2; h++) {
@@ -601,6 +643,12 @@ struct App {
               else if (a == 4) game.startMatch(game.gameMode, kHost);
               else if (a == 5) game.startMatch(game.gameMode, kGuest);
               else if (a == 6) { game.screen = kShop; shopConfirmId.clear(); game.message = "LOJA: ESCOLHA UMA ABA"; }
+              else if (a == 10) { game.screen = kHelp; game.message = "AJUDA: CONTROLES DO JOGO"; }
+              else if (a == 9) {
+                orbit.snap = !orbit.snap;
+                game.message = orbit.snap ? "GIRO DA MESA: PASSOS DE 45 GRAUS"
+                                          : "GIRO DA MESA: SUAVE";
+              }
               else if (a == 8) {
                 game.gameMode = (game.gameMode + 1) % 4;
                 game.message = std::string("TIPO DA SALA: ") + bv::modeName(game.gameMode);
@@ -616,6 +664,13 @@ struct App {
               return;
             }
           }
+        }
+        continue;
+      }
+      if (game.screen == kHelp) {
+        if (in.secondaryPressed || in.triggerPressed) {
+          game.screen = kMenu;
+          game.message = "ESCOLHA UM MODO";
         }
         continue;
       }
@@ -750,25 +805,33 @@ struct App {
 
   void drawScene(const HandInput hands[2]) {
     Renderer& r = renderer;
+    r.beginFrame(baseViewProj);  // sala fixa
     auto W = [&](float x, float y, float z) { return Vec3{x, y + yOffset, z}; };
     if (!mixedReality) {
       r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.12f, 0.11f, 0.13f});
       r.box(W(0, 1.6f, -3.8f), {8, 3.2f, 0.1f}, {0.09f, 0.10f, 0.13f});
     }
+    r.beginFrame(matMul(baseViewProj, tableMatrix()));  // mesa gira/zoom
     drawTable(r, W);
     drawBalls(r);
     drawFx(r);
     if (game.screen == kPlay && game.phase == kAim && game.myTurn() &&
         game.match.table.cue().active)
       drawAim(r);
-    drawPanel(r, W);
+    r.beginFrame(matMul(baseViewProj, panelMatrix()));  // paineis na frente
+    if (game.screen == kPlay || game.screen == kShop) drawPanel(r, W);
     if (game.screen == kMenu) drawMenu(r, W);
     if (game.screen == kShop) drawShop(r, W);
-    // Raios dos controles
+    if (game.screen == kHelp) drawHelp(r, W);
+    // Raios dos controles: posicao fisica da mao, fim na mesa girada.
+    r.beginFrame(baseViewProj);
     for (int h = 0; h < 2; h++) {
       if (!hands[h].ray.valid) continue;
       Vec3 a = hands[h].ray.origin + Vec3{0, yOffset, 0};
       Vec3 b = a + hands[h].ray.dir * 2.6f;
+      float px, pz;
+      if (rayToTable(hands[h].ray, px, pz))
+        b = tablePointToScreen(physToWorld(px, pz, kTableY + 0.01f));
       r.beam(a, b, 0.004f, h == 0 ? Color{0.35f, 0.65f, 0.95f} : Color{0.95f, 0.55f, 0.30f});
       r.sphere(a, 0.035f, {0.25f, 0.27f, 0.32f});
     }
@@ -968,55 +1031,115 @@ struct App {
 
   template <typename WFn>
   void drawPanel(Renderer& r, WFn W) {
-    Vec3 center = W(0, 2.02f, kMenuZ);
-    r.box(center, {1.75f, 0.34f, 0.04f}, {0.07f, 0.09f, 0.13f});
-    r.text("BILHAR VR", W(0, 2.13f, kMenuZ + 0.03f), 0.085f, {0.98f, 0.85f, 0.35f});
+    // HUD limpa no alto, fixa: titulo, placar/turno, moedas, mensagem, forca.
+    r.box(W(0, 2.06f, kMenuZ - 0.03f), {1.90f, 0.44f, 0.04f}, {0.07f, 0.09f, 0.13f});
+    r.text("BILHAR VR", W(-0.62f, 2.19f, kMenuZ), 0.07f, {0.98f, 0.85f, 0.35f});
+    {
+      char coins[64];
+      snprintf(coins, sizeof(coins), "MOEDAS %d", game.prog.coins);
+      r.text(coins, W(0.66f, 2.19f, kMenuZ), 0.062f, {0.98f, 0.85f, 0.15f});
+    }
     std::string line2;
     if (game.screen == kPlay) {
       char buf[160];
+      const char* turn = game.myTurn() ? "SUA VEZ" : "VEZ DO ADVERSARIO";
       if (game.match.table.mode == bv::kFree) {
-        snprintf(buf, sizeof(buf), "%s   ENCACAPADAS %d   MOEDAS %d",
-                 bv::modeName(game.match.table.mode), game.match.pocketedCount,
-                 game.prog.coins);
+        snprintf(buf, sizeof(buf), "TREINO LIVRE   ENCACAPADAS %d   %s",
+                 game.match.pocketedCount, turn);
       } else if (game.match.table.mode == bv::kPool8) {
         const char* g0 = game.match.group[0] < 0 ? "ABERTA" : game.match.group[0] == 0 ? "LISAS" : "LISTRADAS";
         const char* g1 = game.match.group[1] < 0 ? "ABERTA" : game.match.group[1] == 0 ? "LISAS" : "LISTRADAS";
-        snprintf(buf, sizeof(buf), "POOL 8   VOCE %s   %s %s   MOEDAS %d", g0,
-                 game.role == kVsAi ? "IA" : "OUTRO", g1, game.prog.coins);
+        snprintf(buf, sizeof(buf), "POOL 8   VOCE %s X %s %s   %s", g0,
+                 game.role == kVsAi ? "IA" : "OUTRO", g1, turn);
       } else {
-        snprintf(buf, sizeof(buf), "%s   VOCE %d X %d %s   MOEDAS %d",
+        snprintf(buf, sizeof(buf), "%s   VOCE %d X %d %s   %s",
                  bv::modeName(game.match.table.mode),
                  game.match.score[game.myTurnIndex()],
                  game.match.score[1 - game.myTurnIndex()],
-                 game.role == kVsAi ? "IA" : "OUTRO", game.prog.coins);
+                 game.role == kVsAi ? "IA" : "OUTRO", turn);
       }
       line2 = buf;
     } else {
       char buf[128];
-      snprintf(buf, sizeof(buf), "MOEDAS %d   TACO %s", game.prog.coins,
+      snprintf(buf, sizeof(buf), "TACO %s   GIZ E ITENS NA LOJA",
                bv::kCueMaterials[game.prog.equipped].name);
       line2 = buf;
     }
-    r.text(line2, W(0, 2.02f, kMenuZ + 0.03f), 0.045f, {0.92f, 0.94f, 0.96f});
-    r.text(game.message, W(0, 1.93f, kMenuZ + 0.03f), 0.042f, {0.55f, 0.90f, 0.65f});
-    if (game.screen == kPlay && game.role == kHost && !game.guestConnected &&
-        !game.localIp.empty())
-      r.text("SEU IP " + game.localIp, W(0, 1.86f, kMenuZ + 0.03f), 0.035f,
-             {0.75f, 0.80f, 0.88f});
+    fitText(r, line2, W(0, 2.07f, kMenuZ), 1.80f, 0.052f, {0.92f, 0.94f, 0.96f});
+    fitText(r, game.message, W(0, 1.97f, kMenuZ), 1.80f, 0.048f,
+            {0.55f, 0.90f, 0.65f});
+    if (game.screen == kPlay && game.aiming) {
+      r.box(W(0, 1.875f, kMenuZ - 0.01f), {0.90f, 0.04f, 0.02f}, {0.10f, 0.11f, 0.14f});
+      if (game.power > 0.01f) {
+        Color pc{0.25f + game.power * 0.75f, 0.85f - game.power * 0.55f, 0.25f};
+        r.box(W(-0.45f + 0.45f * game.power, 1.875f, kMenuZ),
+             {0.90f * game.power, 0.03f, 0.02f}, pc);
+      }
+      r.text("FORCA", W(-0.62f, 1.875f, kMenuZ), 0.045f, {0.70f, 0.76f, 0.84f});
+    } else if (game.screen == kPlay && game.role == kHost &&
+               !game.guestConnected && !game.localIp.empty()) {
+      fitText(r, "AGUARDANDO O OUTRO QUEST   IP " + game.localIp,
+              W(0, 1.875f, kMenuZ), 1.80f, 0.045f, {0.98f, 0.85f, 0.15f});
+    } else if (game.screen == kPlay) {
+      fitText(r, "ANALOGICO GIRA/ZOOM   CLIQUE VISTA ORIGINAL   B MENU",
+              W(0, 1.875f, kMenuZ), 1.80f, 0.042f, {0.55f, 0.62f, 0.72f});
+    }
   }
 
   template <typename WFn>
   void drawMenu(Renderer& r, WFn W) {
     auto items = menuItems();
+    r.box(W(0, 1.06f, kMenuZ - 0.03f), {1.90f, 1.86f, 0.03f}, {0.04f, 0.08f, 0.13f});
+    r.text("MENU PRINCIPAL", W(0, 1.94f, kMenuZ), 0.08f, {0.97f, 0.98f, 1.0f});
     for (size_t i = 0; i < items.size(); i++) {
       bool hover = hoverButton == (int)i;
-      r.box(W(0, items[i].y, kMenuZ), {kMenuW, kMenuH, 0.035f},
-            hover ? Color{0.16f, 0.45f, 0.28f} : Color{0.10f, 0.14f, 0.20f});
-      r.text(items[i].label, W(0, items[i].y, kMenuZ + 0.03f), 0.058f,
-             hover ? Color{1.0f, 0.95f, 0.70f} : Color{0.92f, 0.94f, 0.96f});
+      bool disabled = items[i].action == 7 && !passthroughAvailable;
+      bool selected = items[i].action == 8 || items[i].action == 9 ||
+                      (items[i].action == 7 && mixedReality);
+      if (hover && !disabled)
+        r.box(W(0, items[i].y, kMenuZ - 0.012f),
+              {kMenuW + 0.07f, kMenuH + 0.028f, 0.02f}, {0.98f, 0.85f, 0.15f});
+      Color bg = disabled ? Color{0.10f, 0.11f, 0.13f}
+                 : hover ? Color{0.16f, 0.50f, 0.30f}
+                 : selected ? Color{0.12f, 0.30f, 0.34f}
+                            : Color{0.10f, 0.14f, 0.20f};
+      r.box(W(0, items[i].y, kMenuZ), {kMenuW, kMenuH, 0.035f}, bg);
+      Color tc = disabled ? Color{0.45f, 0.48f, 0.52f}
+                 : hover ? Color{1.0f, 0.95f, 0.70f}
+                         : Color{0.92f, 0.94f, 0.96f};
+      fitText(r, items[i].label, W(0, items[i].y, kMenuZ + 0.03f),
+              kMenuW - 0.10f, 0.068f, tc);
     }
-    r.text("GATILHO ESCOLHE  B VOLTA  GRIP REINICIA  ANALOGICO ZOOM",
-           W(0, 0.16f, kMenuZ + 0.03f), 0.034f, {0.70f, 0.76f, 0.84f});
+    {
+      char foot[128];
+      snprintf(foot, sizeof(foot), "MOEDAS %d - GATILHO ESCOLHE - ANALOGICO GIRA/ZOOM",
+               game.prog.coins);
+      fitText(r, foot, W(0, 0.17f, kMenuZ), 1.80f, 0.045f, {0.70f, 0.76f, 0.84f});
+    }
+  }
+
+  template <typename WFn>
+  void drawHelp(Renderer& r, WFn W) {
+    r.box(W(0, 1.10f, kMenuZ - 0.03f), {1.95f, 1.70f, 0.03f}, {0.04f, 0.08f, 0.13f});
+    r.text("AJUDA: CONTROLES", W(0, 1.86f, kMenuZ), 0.08f, {0.97f, 0.98f, 1.0f});
+    const char* lines[] = {
+        "GATILHO: APONTA E ESCOLHE NO MENU",
+        "MIRA: APONTA PARA ONDE QUER TACAR",
+        "TACADA: SEGURA O GATILHO, PUXA O TACO",
+        "PARA TRAS E SOLTA",
+        "NA TACADA, ANALOGICO ESQ/DIR: EFEITO",
+        "FORA DA TACADA, ESQ/DIR: GIRA A MESA",
+        "ANALOGICO CIMA/BAIXO: ZOOM",
+        "CLIQUE NO ANALOGICO: VISTA ORIGINAL",
+        "GRIP OU A/X: REINICIA A PARTIDA",
+        "B/Y: VOLTA AO MENU",
+        "2 JOGADORES: MESMA REDE WI-FI",
+    };
+    for (int i = 0; i < 11; i++)
+      fitText(r, lines[i], W(0, 1.68f - i * 0.115f, kMenuZ), 1.80f, 0.055f,
+              {0.88f, 0.92f, 0.97f});
+    r.text("GATILHO OU B/Y: VOLTAR", W(0, 0.34f, kMenuZ), 0.052f,
+           {0.98f, 0.85f, 0.15f});
   }
 
   template <typename WFn>
@@ -1642,14 +1765,7 @@ struct XrApp {
 
           Mat4 proj = projectionFromFov(views[eye].fov, 0.05f, 50.0f);
           Mat4 view = viewFromPose(views[eye].pose);
-          // Zoom: escala a cena em torno do centro da mesa.
-          Vec3 center{0, app.yOffset + kTableY, kTableZ};
-          Mat4 toC = matIdentity(), fromC = matIdentity(), scaleM = matIdentity();
-          toC.m[12] = center.x; toC.m[13] = center.y; toC.m[14] = center.z;
-          fromC.m[12] = -center.x; fromC.m[13] = -center.y; fromC.m[14] = -center.z;
-          scaleM.m[0] = scaleM.m[5] = scaleM.m[10] = app.zoom;
-          Mat4 zoomM = matMul(matMul(toC, scaleM), fromC);
-          app.renderer.beginFrame(matMul(matMul(proj, view), zoomM));
+          app.baseViewProj = matMul(proj, view);
           app.drawScene(hands);
 
           glBindFramebuffer(GL_FRAMEBUFFER, 0);

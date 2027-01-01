@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include "bilhar.hpp"
+#include "camera.hpp"
 #include "shop.hpp"
 
 using namespace bv;
@@ -309,6 +310,47 @@ int main() {
                    "IAP futuro documentado e desligado");
   }
 
+
+  // ---- Giro ao redor da mesa (camera.hpp) ----
+  {
+    using namespace orbitcam;
+    bool roundTrip = true;
+    for (float yaw : {0.0f, 0.7f, -1.57f, 3.14f, 5.5f})
+      for (float zoom : {0.65f, 1.0f, 1.7f}) {
+        float sx, sz, bx, bz;
+        tableToScreen(yaw, zoom, -0.42f, 0.66f, sx, sz);
+        screenToTable(yaw, zoom, sx, sz, bx, bz);
+        if (std::fabs(bx + 0.42f) > 1e-5f || std::fabs(bz - 0.66f) > 1e-5f)
+          roundTrip = false;
+      }
+    fails += check(roundTrip, "giro: mira ida e volta em angulos/zooms");
+    OrbitCam cam;
+    for (int i = 0; i < 60; i++) cam.update(1.0f, 1.0f / 60.0f, false);
+    fails += check(cam.target < -0.9f && cam.target > -1.3f,
+                   "giro suave: direita move vista p/ direita ~66 graus/s");
+    float held = cam.target;
+    for (int i = 0; i < 60; i++) cam.update(0.0f, 1.0f / 60.0f, false);
+    fails += check(cam.target == held && std::fabs(cam.yaw - cam.target) < 0.01f,
+                   "giro: soltar para e assenta");
+    OrbitCam blocked;
+    blocked.update(1.0f, 1.0f, true);
+    fails += check(blocked.target == 0.0f && blocked.yaw == 0.0f,
+                   "giro: congela durante a tacada");
+    OrbitCam snap;
+    snap.snap = true;
+    for (int i = 0; i < 120; i++) snap.update(1.0f, 1.0f / 60.0f, false);
+    bool oneStep = std::fabs(snap.target + kSnapStep) < 1e-6f;
+    snap.update(0.0f, 1.0f / 60.0f, false);
+    snap.update(-1.0f, 1.0f / 60.0f, false);
+    fails += check(oneStep && std::fabs(snap.target) < 1e-6f,
+                   "giro: passos de 45 graus com trava");
+    OrbitCam cam3;
+    cam3.yaw = cam3.target = 3.0f * kPi;
+    cam3.reset();
+    fails += check(std::fabs(normalizeAngle(cam3.target)) < 1e-6f &&
+                       std::fabs(cam3.target - cam3.yaw) <= kPi + 1e-6f,
+                   "giro: reset pelo caminho curto");
+  }
   std::printf("%s: %d testes passaram, %d falhas\n", fails ? "FALHA" : "OK", passed, fails);
   return fails ? 1 : 0;
 }

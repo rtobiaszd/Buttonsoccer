@@ -60,9 +60,21 @@ apitos no fim, gol com apito + arpejo + torcida e compra na loja.
 - **Tempo de jogo**: 2 tempos de 3 minutos com intervalo e fim de jogo com
   resultado, cronômetro no painel; no modo de dois, o tempo é do anfitrião
   e sincroniza para o outro headset. Saída do 2º tempo é do vermelho.
-- **Zoom**: analógico de qualquer controle aproxima/afasta a vista da mesa
-  (suave e com limites); clicar no analógico volta ao zoom normal. Funciona
-  nos três modos e para os dois jogadores.
+- **Giro ao redor da mesa e zoom (v0.7.0)**: analógico para
+  **esquerda/direita** gira a vista ao redor da mesa sem sair do lugar
+  (empurrar para a direita move a vista para o lado direito da mesa);
+  **cima/baixo** dá zoom. No menu, **Giro da mesa** alterna entre giro
+  **suave** e **passos de 45 graus**; **clicar no analógico** volta à
+  vista original (giro e zoom). Só a mesa gira — sala, placar, menu e
+  loja ficam na frente — e durante a puxada do peteleco o giro congela
+  para não atrapalhar a mira. É vista local: no modo dois jogadores cada
+  um gira a sua, sem mudar o estado da partida.
+- **Menu e HUD (v0.7.0)**: menu principal organizado (jogar, loja, meu
+  time, giro da mesa, realidade mista, ajuda) com botões grandes,
+  moldura de destaque ao apontar e estado selecionado/indisponível
+  visível; tela **Ajuda: controles** em pt-BR. HUD fixa no alto com
+  placar, tempo, vez, moedas, mensagem e barra de força na puxada, sem
+  tapar a mesa em qualquer zoom ou ângulo.
 - **Animações**: confetes e rede balançando no gol, placar pulsando, anéis e
   partículas nos impactos botão-bola e botão-botão.
 - **Realidade mista (v0.3.0)**: no menu, alterne entre VR completo e

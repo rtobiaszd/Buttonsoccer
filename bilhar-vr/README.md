@@ -30,7 +30,9 @@ No menu dentro do VR, aponte o controle e aperte o gatilho:
    carambola ou treino) é escolhido no menu antes de criar.
 6. **Loja** — tacos, giz, feltros, bolas e efeitos com moedas ganhas
    jogando (abaixo).
-7. **Modo VR / realidade mista** — alterna entre sala virtual e a mesa
+7. **Giro da mesa** — suave ou passos de 45 graus (abaixo).
+8. **Ajuda: controles** — resumo dos controles em pt-BR.
+9. **Modo VR / realidade mista** — alterna entre sala virtual e a mesa
    sobre o ambiente real (passthrough do Quest 3, se disponível).
 
 ### Como jogar de dois (dois Quest na mesma rede Wi-Fi)
@@ -58,8 +60,18 @@ Enquanto mira, o **analógico para os lados** aplica efeito (spin) na
 branca, que curva a trajetória. O controle vibra na tacada e nos
 impactos, proporcional à força.
 
-- **Zoom**: analógico para cima/baixo aproxima e afasta a vista da
-  mesa; clique no analógico reseta.
+- **Giro ao redor da mesa e zoom (v0.3.0)**: fora da tacada, analógico
+  para **esquerda/direita** gira a vista ao redor da mesa sem sair do
+  lugar; **cima/baixo** dá zoom; **clicar no analógico** volta à vista
+  original. No menu, **Giro da mesa** alterna **suave** ou **passos de
+  45 graus**. Durante a tacada, esquerda/direita continua sendo o
+  **efeito** e o giro congela. Só a mesa gira (painéis ficam na frente)
+  e é vista local: no modo dois jogadores cada um gira a sua.
+- **Menu e HUD (v0.3.0)**: menu principal organizado (jogar, sala 2P,
+  loja, giro da mesa, realidade mista, ajuda) com botões grandes,
+  destaque ao apontar e estado selecionado/indisponível visível; tela
+  **Ajuda: controles**. HUD fixa no alto com placar/turno, moedas,
+  mensagem e barra de força na tacada, sem tapar a mesa.
 - **Grip ou botão A/X**: reinicia a partida.
 - **Botão B/Y**: volta ao menu e desconecta.
 
@@ -162,7 +174,7 @@ g++ -std=c++17 -I app/src/main/cpp tests/bilhar_test.cpp -o /tmp/bilhar_test
 - `tests/bilhar_test.cpp` — testes de física/regras/loja/economia/save.
 - `tools/build-apk.sh` — build do APK sem Gradle.
 
-Package `com.rtzd.bilhar.vr`, versão 0.2.1 (versionCode 3), com a
-loja interna. Ainda não testado num
+Package `com.rtzd.bilhar.vr`, versão 0.3.0 (versionCode 4), com loja
+interna, giro ao redor da mesa e menu/HUD novos. Ainda não testado num
 headset de verdade: altura da mesa, sensação da tacada, zoom,
 passthrough e descoberta na rede aguardam o teste nos dois Quest.

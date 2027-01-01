@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <string>
 #include "audio.hpp"
+#include "camera.hpp"
 #include "physics.hpp"
 #include "shop.hpp"
 
@@ -323,6 +324,47 @@ int main() {
     for (float v : buf) tail = std::max(tail, std::fabs(v));
     assert(tail < 0.001f);
   }
-  std::printf("OK: 19 testes de fisica/progressao/times/loja/som (C++) passaram\n");
+
+  // ---- Giro ao redor da mesa (camera.hpp) ----
+  {
+    using namespace orbitcam;
+    // Ida e volta mira: mesa -> tela -> mesa em varios angulos/zooms
+    for (float yaw : {0.0f, 0.7f, -1.57f, 3.14f, 5.5f})
+      for (float zoom : {0.72f, 1.0f, 1.65f}) {
+        float sx, sz, bx, bz;
+        tableToScreen(yaw, zoom, 0.31f, -0.83f, sx, sz);
+        screenToTable(yaw, zoom, sx, sz, bx, bz);
+        assert(std::fabs(bx - 0.31f) < 1e-5f && std::fabs(bz + 0.83f) < 1e-5f);
+      }
+    // Empurrar para a direita move a vista para o lado direito (yaw cai)
+    OrbitCam cam;
+    for (int i = 0; i < 60; i++) cam.update(1.0f, 1.0f / 60.0f, false);
+    assert(cam.target < -0.9f && cam.target > -1.3f);  // ~66 graus em 1 s
+    float held = cam.target;
+    for (int i = 0; i < 60; i++) cam.update(0.0f, 1.0f / 60.0f, false);
+    assert(cam.target == held);                        // solta: para
+    assert(std::fabs(cam.yaw - cam.target) < 0.01f);  // assentou
+    // Zona morta nao gira; bloqueado (puxada) congela
+    OrbitCam cam2;
+    cam2.update(0.1f, 1.0f, false);
+    assert(cam2.target == 0.0f);
+    cam2.update(1.0f, 1.0f, true);
+    assert(cam2.target == 0.0f && cam2.yaw == 0.0f);
+    // Passos de 45 graus com trava: segurar nao repete
+    OrbitCam snap;
+    snap.snap = true;
+    for (int i = 0; i < 120; i++) snap.update(1.0f, 1.0f / 60.0f, false);
+    assert(std::fabs(snap.target + kSnapStep) < 1e-6f);
+    snap.update(0.0f, 1.0f / 60.0f, false);            // volta ao centro
+    snap.update(-1.0f, 1.0f / 60.0f, false);           // passo de volta
+    assert(std::fabs(snap.target) < 1e-6f);
+    // Reset volta pelo caminho curto mesmo apos mais de uma volta
+    OrbitCam cam3;
+    cam3.yaw = cam3.target = 3.0f * kPi;               // 540 graus
+    cam3.reset();
+    assert(std::fabs(normalizeAngle(cam3.target)) < 1e-6f);
+    assert(std::fabs(cam3.target - cam3.yaw) <= kPi + 1e-6f);
+  }
+  std::printf("OK: 20 testes de fisica/progressao/times/loja/som/giro (C++) passaram\n");
   return 0;
 }
