@@ -36,7 +36,7 @@ double nowSec() {
   return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
 }
 
-enum Mode { kMenu, kVsAi, kHostWait, kHostPlay, kGuestSearch, kGuestPlay };
+enum Mode { kMenu, kVsAi, kHostWait, kHostPlay, kGuestSearch, kGuestPlay, kCollection };
 enum Phase { kAim = 0, kMoving = 1, kGoalPause = 2, kAiWait = 3, kHalfBreak = 4, kFullTime = 5 };
 
 struct Ray { Vec3 origin; Vec3 dir; bool valid = false; };
@@ -71,6 +71,50 @@ struct Game {
   // Posicoes suavizadas para render (guest interpola pacotes)
   float renderX[32], renderZ[32];
   std::mt19937 rng{std::random_device{}()};
+  // Progressao local (moedas, desbloqueios, material equipado)
+  fb::Progression prog;
+  std::string savePath;
+  int guestMaterial = 0;   // material do outro jogador (multiplayer)
+  int coinsThisMatch = 0;
+  bool hatTrickAwarded = false;
+  void loadProg() {
+    if (savePath.empty()) return;
+    FILE* f = fopen(savePath.c_str(), "r");
+    if (!f) return;
+    int c = 0, u = 0, e = 0;
+    if (fscanf(f, "%d %d %d", &c, &u, &e) == 3) {
+      prog.coins = std::max(0, c);
+      prog.unlocked = std::max(0, std::min(fb::kMaterialCount - 1, u));
+      prog.equipped = std::max(0, std::min(prog.unlocked, e));
+    }
+    fclose(f);
+  }
+  void saveProg() const {
+    if (savePath.empty()) return;
+    FILE* f = fopen(savePath.c_str(), "w");
+    if (!f) return;
+    fprintf(f, "%d %d %d\n", prog.coins, prog.unlocked, prog.equipped);
+    fclose(f);
+  }
+  void earnCoins(int amount, const char* why) {
+    prog.earn(amount);
+    coinsThisMatch += amount;
+    saveProg();
+    (void)why;
+  }
+  // Aplica materiais efetivos da partida (IA espelha o jogador; 2P limita a 2 niveis).
+  void applyMaterials() {
+    if (mode == kVsAi) {
+      match.material[fb::kPlayer] = prog.equipped;
+      match.material[fb::kAi] = prog.equipped;
+    } else if (mode == kHostPlay || mode == kHostWait) {
+      match.material[fb::kPlayer] = fb::effectiveMaterial(prog.equipped, guestMaterial, true);
+      match.material[fb::kAi] = fb::effectiveMaterial(guestMaterial, prog.equipped, true);
+    } else if (isGuest()) {
+      match.material[fb::kAi] = fb::effectiveMaterial(prog.equipped, guestMaterial, true);
+      // material do anfitriao vem no STATE
+    }
+  }
   // Feedback haptico: pulsos pendentes para o XrApp aplicar nos controles.
   // hand: 0 esquerda, 1 direita, -1 as duas.
   struct Pulse { int hand; float amplitude; float durationSec; };
@@ -99,6 +143,8 @@ struct Game {
     match.scoreAi = 0;
     clock.reset();
     particles.clear(); rings.clear(); goalAnim = 0; scorePulse = 0;
+    coinsThisMatch = 0; hatTrickAwarded = false;
+    applyMaterials();
     fb::resetPositions(match);
     phase = kAim;
     turn = fb::kPlayer;
@@ -183,9 +229,9 @@ struct Game {
                      ++stateSeq, turn, (int)phase, match.scorePlayer, match.scoreAi);
     for (auto& b : match.bodies)
       n += snprintf(buf + n, sizeof(buf) - n, " %.4f %.4f %.4f %.4f", b.x, b.z, b.vx, b.vz);
-    n += snprintf(buf + n, sizeof(buf) - n, " C %d %d %d %d", clock.half,
+    n += snprintf(buf + n, sizeof(buf) - n, " C %d %d %d %d M %d %d", clock.half,
                   (int)std::lround(clock.remaining * 10), clock.inBreak ? 1 : 0,
-                  clock.finished ? 1 : 0);
+                  clock.finished ? 1 : 0, match.material[0], match.material[1]);
     return std::string(buf, n);
   }
   void sendState() {
@@ -205,7 +251,7 @@ struct Game {
     int newPhase = nextInt();
     int sp = nextInt(), sa = nextInt();
     if (sp != match.scorePlayer || sa != match.scoreAi) {
-      if (sa > match.scoreAi) { message = "GOOOL! VOCE MARCOU!"; pulse(-1, 1.0f, 0.35f); spawnGoalFx(fb::kAi); }
+      if (sa > match.scoreAi) { message = "GOOOL! VOCE MARCOU!"; pulse(-1, 1.0f, 0.35f); spawnGoalFx(fb::kAi); earnCoins(fb::kCoinsGoal, "gol"); }
       else if (sp > match.scorePlayer) { message = "GOL DO ANFITRIAO"; pulse(-1, 0.55f, 0.18f); spawnGoalFx(fb::kPlayer); }
     }
     turn = newTurn;
@@ -222,6 +268,13 @@ struct Game {
       clock.remaining = nextInt() / 10.0f;
       clock.inBreak = nextInt() != 0;
       clock.finished = nextInt() != 0;
+      while (*p == ' ') p++;
+      if (*p == 'M') {
+        p++;
+        match.material[0] = nextInt();
+        match.material[1] = nextInt();
+        guestMaterial = match.material[0];
+      }
     }
     if (clock.finished) {
       message = match.scoreAi > match.scorePlayer ? "FIM DE JOGO: VOCE VENCEU!"
@@ -255,6 +308,8 @@ struct Game {
       lastBeacon = 0;
     } else if (m == kMenu) {
       message = "ESCOLHA UM MODO";
+    } else if (m == kCollection) {
+      message = "COLECAO DE BOTOES";
     }
   }
 
@@ -269,6 +324,9 @@ struct Game {
         if (cmd == "SEARCH") {
           udp.sendTo(from, "FBVR1 BEACON");
         } else if (cmd == "JOIN") {
+          int gm = 0;
+          if (sscanf(msg.c_str(), "FBVR1 JOIN %d", &gm) == 1)
+            guestMaterial = std::max(0, std::min(fb::kMaterialCount - 1, gm));
           bool wasWaiting = (mode == kHostWait);
           udp.peer = from;
           udp.hasPeer = true;
@@ -286,7 +344,7 @@ struct Game {
               turn == fb::kAi && phase == kAim) {
             for (auto& b : match.bodies)
               if (b.id == discId && b.team == fb::kAi && !b.isBall) {
-                fb::flick(b, dx, dz, power);
+                fb::flick(b, dx, dz, power, match.material[fb::kAi]);
                 phase = kMoving;
                 turn = fb::kPlayer;  // proximo turno e do anfitriao
                 message = "PETELECO DO OUTRO JOGADOR!";
@@ -306,7 +364,9 @@ struct Game {
         if (cmd == "BEACON") {
           udp.peer = from;
           udp.hasPeer = true;
-          udp.sendPeer("FBVR1 JOIN");
+          char joinBuf[64];
+          snprintf(joinBuf, sizeof(joinBuf), "FBVR1 JOIN %d", prog.equipped);
+          udp.sendPeer(joinBuf);
           mode = kGuestPlay;
           guestConnected = false;
           lastStateRecv = nowSec();
@@ -368,6 +428,10 @@ struct Game {
         pulse(-1, 0.6f, 0.25f); sendState();
       } else if (ev == 3) {
         phase = kFullTime; fb::stopAll(match); aiming = false;
+        earnCoins(fb::kCoinsComplete, "partida completa");
+        if (match.scorePlayer > match.scoreAi) earnCoins(fb::kCoinsWin, "vitoria");
+        else if (match.scorePlayer == match.scoreAi) earnCoins(fb::kCoinsDraw, "empate");
+        if (match.scoreAi == 0) earnCoins(fb::kCoinsCleanSheet, "sem sofrer gol");
         message = match.scorePlayer > match.scoreAi ? "FIM DE JOGO: AZUL VENCEU!"
                 : match.scorePlayer < match.scoreAi ? "FIM DE JOGO: VERMELHO VENCEU"
                                                     : "FIM DE JOGO: EMPATE";
@@ -406,6 +470,13 @@ struct Game {
           message = goal == fb::kPlayer ? "GOOOL! VOCE MARCOU!" : "GOL DO OUTRO JOGADOR";
         pulse(-1, goal == fb::kPlayer ? 1.0f : 0.55f, goal == fb::kPlayer ? 0.35f : 0.18f);
         spawnGoalFx(goal);
+        if (goal == fb::kPlayer) {
+          earnCoins(fb::kCoinsGoal, "gol");
+          if (match.scorePlayer >= 3 && !hatTrickAwarded) {
+            hatTrickAwarded = true;
+            earnCoins(fb::kCoinsHatTrick, "hat-trick");
+          }
+        }
         sendState();
       } else if (fb::allStopped(match)) {
         fb::stopAll(match);
@@ -466,7 +537,7 @@ struct Game {
     }
     for (auto& b : match.bodies)
       if (b.id == discId) {
-        fb::flick(b, dx, dz, power);
+        fb::flick(b, dx, dz, power, match.material[myTeam()]);
         break;
       }
     phase = kMoving;
@@ -515,11 +586,14 @@ namespace {
 // ---------- cena ----------
 struct MenuButton { const char* label; Mode mode; float y; };
 constexpr float kMenuZ = -2.05f;
-constexpr float kMenuW = 1.25f, kMenuH = 0.20f;
-const MenuButton kButtons[3] = {
-    {"JOGAR CONTRA A IA", kVsAi, 1.52f},
-    {"CRIAR SALA (2 JOGADORES)", kHostWait, 1.28f},
-    {"ENTRAR NA SALA", kGuestSearch, 1.04f},
+constexpr float kMenuW = 1.35f, kMenuH = 0.17f;
+constexpr int kButtonCount = 5;
+const MenuButton kButtons[kButtonCount] = {
+    {"JOGAR CONTRA A IA", kVsAi, 1.66f},
+    {"CRIAR SALA (2 JOGADORES)", kHostWait, 1.45f},
+    {"ENTRAR NA SALA", kGuestSearch, 1.24f},
+    {"COLECAO DE BOTOES", kCollection, 1.03f},
+    {"MODO VR / REALIDADE MISTA", kMenu, 0.82f},  // alterna passthrough
 };
 
 struct HandInput {
@@ -537,6 +611,9 @@ struct App {
   float yOffset = 0;  // deslocamento render (espaco LOCAL sem chao)
   int hoverButton = -1;
   float zoom = 1.0f, zoomTarget = 1.0f;  // zoom suave da vista da mesa
+  bool passthroughAvailable = false;     // XR_FB_passthrough presente
+  bool mixedReality = false;             // mesa virtual sobre o ambiente real
+  int hoverRow = -1;                     // linha da colecao sob o raio
 
   // fisica -> mundo (com virada de 180 graus para o guest ver o time dele perto)
   Vec3 physToWorld(float x, float z, float y) const {
@@ -563,13 +640,13 @@ struct App {
     float x = (ray.origin.x + ray.dir.x * t) / zoom;
     float y = kTableY + (ray.origin.y + ray.dir.y * t - kTableY) / zoom;
     if (std::fabs(x) > kMenuW * 0.5f) return -1;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < kButtonCount; i++)
       if (std::fabs(y - kButtons[i].y) <= kMenuH * 0.5f) return i;
     return -1;
   }
 
   void handleInput(const HandInput hands[2], float dt) {
-    hoverButton = -1;
+    hoverButton = -1; hoverRow = -1;
     // Zoom: analogico de qualquer controle (cima aproxima); clique reseta.
     for (int h = 0; h < 2; h++) {
       float axis = hands[h].thumbY + hands[h].thumbX * 0.6f;
@@ -587,9 +664,56 @@ struct App {
           hoverButton = b;
           if (in.triggerPressed) {
             game.pulse(h, 0.5f, 0.05f);
+            if (b == kButtonCount - 1) {  // alterna VR / realidade mista
+              if (passthroughAvailable) {
+                mixedReality = !mixedReality;
+                game.message = mixedReality ? "REALIDADE MISTA LIGADA" : "MODO VR COMPLETO";
+              } else {
+                game.message = "REALIDADE MISTA NAO DISPONIVEL NESTE HEADSET";
+                game.pulse(h, 0.25f, 0.08f);
+              }
+              return;
+            }
             game.localIp = localIpAddress();
             game.startMode(kButtons[b].mode);
             return;
+          }
+        }
+        continue;
+      }
+      if (game.mode == kCollection) {
+        if (in.secondaryPressed) { game.startMode(kMenu); return; }
+        float t = std::fabs(in.ray.dir.z) > 1e-6f ? (kMenuZ - in.ray.origin.z) / in.ray.dir.z : -1;
+        if (t > 0) {
+          float x = (in.ray.origin.x + in.ray.dir.x * t) / zoom;
+          float y = kTableY + (in.ray.origin.y + in.ray.dir.y * t - kTableY) / zoom;
+          if (std::fabs(x) < 0.95f) {
+            for (int i = 0; i < fb::kMaterialCount; i++) {
+              float rowY = 1.62f - i * 0.155f;
+              if (std::fabs(y - rowY) <= 0.072f) {
+                hoverRow = i;
+                if (in.triggerPressed) {
+                  if (i <= game.prog.unlocked) {
+                    game.prog.equip(i);
+                    game.saveProg();
+                    game.message = std::string("EQUIPADO: ") + fb::kMaterials[i].name;
+                    game.pulse(h, 0.5f, 0.05f);
+                  } else if (i == game.prog.unlocked + 1) {
+                    if (game.prog.buyNext()) {
+                      game.saveProg();
+                      game.message = std::string("DESBLOQUEADO: ") + fb::kMaterials[i].name;
+                      game.pulse(h, 0.9f, 0.18f);
+                    } else {
+                      game.message = "MOEDAS INSUFICIENTES. JOGUE PARA GANHAR";
+                      game.pulse(h, 0.25f, 0.08f);
+                    }
+                  } else {
+                    game.message = "DESBLOQUEIE O ANTERIOR PRIMEIRO";
+                    game.pulse(h, 0.25f, 0.08f);
+                  }
+                }
+              }
+            }
           }
         }
         continue;
@@ -645,9 +769,11 @@ struct App {
   void drawScene(const HandInput hands[2]) {
     Renderer& r = renderer;
     auto W = [&](float x, float y, float z) { return Vec3{x, y + yOffset, z}; };
-    // Sala simples
-    r.box(W(0, -0.05f, -1.2f), {7, 0.1f, 7}, {0.13f, 0.14f, 0.17f});
-    r.box(W(0, 1.6f, -3.6f), {7, 3.2f, 0.1f}, {0.10f, 0.12f, 0.16f});
+    // Sala simples (some na realidade mista: aparece o ambiente real)
+    if (!mixedReality) {
+      r.box(W(0, -0.05f, -1.2f), {7, 0.1f, 7}, {0.13f, 0.14f, 0.17f});
+      r.box(W(0, 1.6f, -3.6f), {7, 3.2f, 0.1f}, {0.10f, 0.12f, 0.16f});
+    }
     // Mesa maior (tabua oficial ampliada p/ VR): madeira com veio procedural
     const float tableW = fb::Field::kHalfWidth * 2 + 0.42f;
     const float tableL = fb::Field::kHalfLength * 2 + 0.62f;
@@ -749,9 +875,25 @@ struct App {
                b.r * 0.5f, 0.004f, {0.15f, 0.15f, 0.18f});
         continue;
       }
-      Color main = b.team == fb::kPlayer ? Color{0.13f, 0.36f, 0.95f} : Color{0.90f, 0.16f, 0.15f};
-      Color dark = b.team == fb::kPlayer ? Color{0.07f, 0.20f, 0.62f} : Color{0.58f, 0.09f, 0.09f};
-      Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f} : Color{0.96f, 0.96f, 0.96f};
+      Color teamCol = b.team == fb::kPlayer ? Color{0.13f, 0.36f, 0.95f} : Color{0.90f, 0.16f, 0.15f};
+      static const Color kMatCol[8] = {
+          {0.13f,0.36f,0.95f},  // plastico: cor do time
+          {0.55f,0.36f,0.18f},  // madeira
+          {0.72f,0.45f,0.20f},  // bronze
+          {0.78f,0.80f,0.84f},  // prata
+          {0.95f,0.75f,0.18f},  // ouro
+          {0.88f,0.90f,0.94f},  // platina
+          {0.55f,0.90f,0.98f},  // diamante
+          {0.42f,0.45f,0.50f},  // titanio
+      };
+      int matIdx = game.match.material[b.team];
+      Color matCol = matIdx == 0 ? teamCol : kMatCol[matIdx];
+      float mixAmt = matIdx == 0 ? 0.0f : 0.55f;
+      Color main{teamCol.r + (matCol.r - teamCol.r) * mixAmt,
+                 teamCol.g + (matCol.g - teamCol.g) * mixAmt,
+                 teamCol.b + (matCol.b - teamCol.b) * mixAmt};
+      Color dark{main.r * 0.55f, main.g * 0.55f, main.b * 0.55f};
+      Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f} : matCol;
       float flip = game.isGuest() ? 3.14159f : 0.0f;
       if (b.isGk) {
         // Goleiro: bloco retangular com faixa e numero
@@ -832,15 +974,68 @@ struct App {
     }
     // Menu
     if (game.mode == kMenu) {
-      r.text("ESCOLHA COM O GATILHO", W(0, 1.78f, kMenuZ), 0.09f, {0.97f, 0.98f, 1.0f});
-      for (int i = 0; i < 3; i++) {
+      r.text("ESCOLHA COM O GATILHO", W(0, 1.86f, kMenuZ), 0.09f, {0.97f, 0.98f, 1.0f});
+      for (int i = 0; i < kButtonCount; i++) {
         Color bg = i == hoverButton ? Color{0.10f, 0.45f, 0.42f} : Color{0.08f, 0.16f, 0.24f};
         r.box(W(0, kButtons[i].y, kMenuZ), {kMenuW, kMenuH, 0.03f}, bg);
-        r.text(kButtons[i].label, W(0, kButtons[i].y, kMenuZ + 0.02f), 0.085f,
-               {0.97f, 0.98f, 1.0f});
+        std::string label = kButtons[i].label;
+        if (i == kButtonCount - 1)
+          label = !passthroughAvailable ? "REALIDADE MISTA: INDISPONIVEL"
+                  : mixedReality ? "REALIDADE MISTA: LIGADA" : "REALIDADE MISTA: DESLIGADA";
+        r.text(label, W(0, kButtons[i].y, kMenuZ + 0.02f), 0.075f, {0.97f, 0.98f, 1.0f});
       }
-      r.text("11X11 - 2 TEMPOS DE 3 MIN - ANALOGICO: ZOOM", W(0, 0.84f, kMenuZ), 0.06f,
+      char info[96];
+      snprintf(info, sizeof(info), "MOEDAS %d - BOTOES DE %s", game.prog.coins,
+               fb::kMaterials[game.prog.equipped].name);
+      r.text(info, W(0, 0.64f, kMenuZ), 0.06f, {0.98f, 0.85f, 0.15f});
+      r.text("11X11 - 2 TEMPOS DE 3 MIN - ANALOGICO: ZOOM", W(0, 0.54f, kMenuZ), 0.055f,
              {0.65f, 0.72f, 0.80f});
+    }
+    if (game.mode == kCollection) {
+      r.box(W(0, 1.18f, kMenuZ - 0.03f), {2.05f, 1.55f, 0.03f}, {0.04f, 0.08f, 0.13f});
+      char title[96];
+      snprintf(title, sizeof(title), "COLECAO - MOEDAS %d", game.prog.coins);
+      r.text(title, W(0, 1.84f, kMenuZ), 0.09f, {0.98f, 0.85f, 0.15f});
+      r.text("FOR PRE DES DEF EFE", W(0.42f, 1.73f, kMenuZ), 0.05f, {0.65f, 0.72f, 0.80f});
+      static const Color kMatCol[8] = {
+          {0.20f,0.45f,0.95f},{0.55f,0.36f,0.18f},{0.72f,0.45f,0.20f},{0.78f,0.80f,0.84f},
+          {0.95f,0.75f,0.18f},{0.88f,0.90f,0.94f},{0.55f,0.90f,0.98f},{0.42f,0.45f,0.50f}};
+      for (int i = 0; i < fb::kMaterialCount; i++) {
+        float rowY = 1.62f - i * 0.155f;
+        bool unlocked = i <= game.prog.unlocked;
+        bool equipped = i == game.prog.equipped;
+        Color bg = i == hoverRow ? Color{0.10f, 0.45f, 0.42f}
+                   : equipped ? Color{0.16f, 0.30f, 0.18f} : Color{0.08f, 0.16f, 0.24f};
+        r.box(W(0, rowY, kMenuZ), {1.95f, 0.135f, 0.02f}, bg);
+        r.button(W(-0.86f, rowY, kMenuZ + 0.05f), 0.11f, 0.035f,
+                 unlocked ? kMatCol[i] : Color{0.25f, 0.27f, 0.30f});
+        char line[96];
+        if (equipped)
+          snprintf(line, sizeof(line), "%s (EQUIPADO)", fb::kMaterials[i].name);
+        else if (unlocked)
+          snprintf(line, sizeof(line), "%s", fb::kMaterials[i].name);
+        else
+          snprintf(line, sizeof(line), "%s - %d MOEDAS", fb::kMaterials[i].name,
+                   fb::kMaterials[i].cost);
+        r.text(line, W(-0.38f, rowY, kMenuZ + 0.02f), 0.062f,
+               unlocked ? Color{0.97f,0.98f,1.0f} : Color{0.55f,0.60f,0.68f});
+        const int attrs[5] = {fb::kMaterials[i].power, fb::kMaterials[i].precision,
+                              fb::kMaterials[i].slide, fb::kMaterials[i].defense,
+                              fb::kMaterials[i].curve};
+        for (int a = 0; a < 5; a++) {
+          float bx = 0.18f + a * 0.17f;
+          r.box(W(bx, rowY - 0.035f, kMenuZ + 0.015f), {0.13f, 0.018f, 0.01f},
+                {0.16f, 0.20f, 0.26f});
+          r.box(W(bx - 0.065f + attrs[a] * 0.0065f, rowY - 0.035f, kMenuZ + 0.02f),
+                {attrs[a] * 0.013f, 0.018f, 0.01f}, {0.18f, 0.83f, 0.75f});
+          char num[4]; snprintf(num, sizeof(num), "%d", attrs[a]);
+          r.text(num, W(bx, rowY + 0.028f, kMenuZ + 0.02f), 0.045f, {0.85f, 0.90f, 0.95f});
+        }
+      }
+      r.text("GATILHO: EQUIPAR/DESBLOQUEAR   B/Y: VOLTAR", W(0, 0.30f, kMenuZ), 0.055f,
+             {0.65f, 0.72f, 0.80f});
+      r.text("GANHE MOEDAS: GOL 10 - VITORIA 50 - PARTIDA 30", W(0, 0.20f, kMenuZ), 0.05f,
+             {0.98f, 0.85f, 0.15f});
     }
     // Raios dos controles
     for (int h = 0; h < 2; h++) {
@@ -942,6 +1137,13 @@ struct XrApp {
   bool prevPrimary[2] = {false, false};
   bool prevSecondary[2] = {false, false};
   bool prevThumb[2] = {false, false};
+  // Passthrough (realidade mista)
+  XrPassthroughFB passthrough = XR_NULL_HANDLE;
+  XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
+  PFN_xrCreatePassthroughFB createPassthrough = nullptr;
+  PFN_xrDestroyPassthroughFB destroyPassthrough = nullptr;
+  PFN_xrCreatePassthroughLayerFB createPassthroughLayer = nullptr;
+  PFN_xrDestroyPassthroughLayerFB destroyPassthroughLayer = nullptr;
 
   bool initEgl() {
     display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -982,14 +1184,16 @@ struct XrApp {
     xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr);
     std::vector<XrExtensionProperties> exts(extCount, {XR_TYPE_EXTENSION_PROPERTIES});
     xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
-    bool hasGles = false, hasLocalFloor = false;
+    bool hasGles = false, hasLocalFloor = false, hasPassthrough = false;
     for (auto& e : exts) {
       if (std::strcmp(e.extensionName, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME) == 0) hasGles = true;
       if (std::strcmp(e.extensionName, XR_EXT_LOCAL_FLOOR_EXTENSION_NAME) == 0) hasLocalFloor = true;
+      if (std::strcmp(e.extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME) == 0) hasPassthrough = true;
     }
     if (!hasGles) { LOGE("XR_KHR_opengl_es_enable ausente"); return false; }
     std::vector<const char*> enabled = {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
     if (hasLocalFloor) enabled.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
+    if (hasPassthrough) enabled.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
 
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(ici.applicationInfo.applicationName, "Futebol de Botao VR",
@@ -1050,9 +1254,41 @@ struct XrApp {
 
     if (!createActions()) return false;
     if (!createSwapchains()) return false;
+    if (hasPassthrough) initPassthrough();
     glGenFramebuffers(1, &framebuffer);
     app.game.localIp = localIpAddress();
     return true;
+  }
+
+  void initPassthrough() {
+    XrSystemPassthroughPropertiesFB props{XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB};
+    XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+    sysProps.next = &props;
+    if (!XR_SUCCEEDED(xrGetSystemProperties(instance, system, &sysProps)) ||
+        !props.supportsPassthrough) {
+      LOGI("Passthrough nao suportado neste headset");
+      return;
+    }
+    xrGetInstanceProcAddr(instance, "xrCreatePassthroughFB",
+                          (PFN_xrVoidFunction*)&createPassthrough);
+    xrGetInstanceProcAddr(instance, "xrDestroyPassthroughFB",
+                          (PFN_xrVoidFunction*)&destroyPassthrough);
+    xrGetInstanceProcAddr(instance, "xrCreatePassthroughLayerFB",
+                          (PFN_xrVoidFunction*)&createPassthroughLayer);
+    xrGetInstanceProcAddr(instance, "xrDestroyPassthroughLayerFB",
+                          (PFN_xrVoidFunction*)&destroyPassthroughLayer);
+    if (!createPassthrough || !createPassthroughLayer) return;
+    XrPassthroughCreateInfoFB ci{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+    ci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+    if (!xrOk(createPassthrough(session, &ci, &passthrough), "xrCreatePassthroughFB")) return;
+    XrPassthroughLayerCreateInfoFB li{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+    li.passthrough = passthrough;
+    li.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+    if (!xrOk(createPassthroughLayer(session, &li, &passthroughLayer),
+              "xrCreatePassthroughLayerFB"))
+      return;
+    app.passthroughAvailable = true;
+    LOGI("Passthrough disponivel (realidade mista)");
   }
 
   bool createActions() {
@@ -1312,7 +1548,12 @@ struct XrApp {
 
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView layerViews[2]{};
-    const XrCompositionLayerBaseHeader* layers[1] = {
+    XrCompositionLayerPassthroughFB ptLayer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+    ptLayer.space = refSpace;
+    ptLayer.layerHandle = passthroughLayer;
+    bool usePassthrough = app.mixedReality && app.passthroughAvailable;
+    const XrCompositionLayerBaseHeader* layers[2] = {
+        (const XrCompositionLayerBaseHeader*)&ptLayer,
         (const XrCompositionLayerBaseHeader*)&layer};
     bool haveLayer = false;
 
@@ -1346,7 +1587,8 @@ struct XrApp {
           glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
                                     sc.depthRb);
           glViewport(0, 0, sc.width, sc.height);
-          glClearColor(0.05f, 0.06f, 0.09f, 1.0f);
+          if (usePassthrough) glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+          else glClearColor(0.05f, 0.06f, 0.09f, 1.0f);
           glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
           Mat4 proj = projectionFromFov(views[eye].fov, 0.05f, 50.0f);
@@ -1377,13 +1619,17 @@ struct XrApp {
     XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
     endInfo.displayTime = frameState.predictedDisplayTime;
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    endInfo.layerCount = haveLayer ? 1 : 0;
-    endInfo.layers = haveLayer ? layers : nullptr;
+    endInfo.layerCount = haveLayer ? (usePassthrough ? 2 : 1) : 0;
+    endInfo.layers = haveLayer ? (usePassthrough ? layers : &layers[1]) : nullptr;
     xrEndFrame(session, &endInfo);
   }
 
   void shutdown() {
     app.game.udp.close();
+    if (passthroughLayer != XR_NULL_HANDLE && destroyPassthroughLayer)
+      destroyPassthroughLayer(passthroughLayer);
+    if (passthrough != XR_NULL_HANDLE && destroyPassthrough)
+      destroyPassthrough(passthrough);
     if (session != XR_NULL_HANDLE) xrDestroySession(session);
     if (instance != XR_NULL_HANDLE) xrDestroyInstance(instance);
   }
@@ -1401,6 +1647,11 @@ void android_main(android_app* androidApp) {
   androidApp->onAppCmd = onAppCmd;
   ANativeActivity_setWindowFlags(androidApp->activity, AWINDOW_FLAG_KEEP_SCREEN_ON, 0);
   XrApp xr;
+  if (androidApp->activity->internalDataPath) {
+    xr.app.game.savePath =
+        std::string(androidApp->activity->internalDataPath) + "/progressao.txt";
+    xr.app.game.loadProg();
+  }
   if (!xr.init(androidApp)) {
     LOGE("Falha ao inicializar OpenXR");
     return;

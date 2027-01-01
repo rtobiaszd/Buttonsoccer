@@ -49,6 +49,8 @@ struct Match {
   int ballIndex = 22;
   int scorePlayer = 0, scoreAi = 0;
   int lastGoal = -1;  // -1 nenhum, kPlayer/kAi quem marcou
+  int material[2] = {0, 0};  // material equipado por time (progressao)
+  int lastTouchTeam = -1;    // ultimo time que tocou na bola (efeito/curva)
   std::vector<Impact> impacts;  // choques do ultimo step (animacao)
   Body& ball() { return bodies[ballIndex]; }
   const Body& ball() const { return bodies[ballIndex]; }
@@ -100,11 +102,73 @@ inline bool allStopped(const Match& m, float eps = 0.012f) {
 }
 inline void stopAll(Match& m) { for (auto& b : m.bodies) { b.vx = 0; b.vz = 0; } }
 
+// ---- progressao de materiais dos botoes ----
+// Ranking: plastico -> madeira -> bronze -> prata -> ouro -> platina ->
+// diamante -> titanio. Atributos 1..10; efeitos pequenos e equilibrados.
+struct Material {
+  const char* name;
+  int cost;  // moedas para desbloquear (sequencial)
+  int power, precision, slide, defense, curve;
+};
+static constexpr Material kMaterials[8] = {
+    {"PLASTICO", 0,     3, 4, 4, 3, 2},
+    {"MADEIRA",  150,   4, 5, 4, 4, 3},
+    {"BRONZE",   400,   5, 5, 5, 5, 4},
+    {"PRATA",    900,   6, 6, 6, 5, 5},
+    {"OURO",     1800,  7, 7, 6, 6, 6},
+    {"PLATINA",  3500,  7, 8, 7, 7, 7},
+    {"DIAMANTE", 6500,  8, 9, 8, 8, 8},
+    {"TITANIO",  11000, 9, 9, 8, 9, 9},
+};
+static constexpr int kMaterialCount = 8;
+inline const Material& materialAt(int idx) {
+  return kMaterials[std::max(0, std::min(kMaterialCount - 1, idx))];
+}
+// Multiplayer: diferenca efetiva de material limitada a 2 niveis (equilibrio).
+inline int effectiveMaterial(int mine, int opponent, bool multiplayer) {
+  mine = std::max(0, std::min(kMaterialCount - 1, mine));
+  if (!multiplayer) return mine;
+  return std::min(mine, std::max(0, std::min(kMaterialCount - 1, opponent)) + 2);
+}
+
+struct Progression {
+  int coins = 0;
+  int unlocked = 0;   // maior indice desbloqueado
+  int equipped = 0;
+  void earn(int amount) { if (amount > 0) coins += amount; }
+  bool canBuyNext() const {
+    return unlocked + 1 < kMaterialCount && coins >= kMaterials[unlocked + 1].cost;
+  }
+  bool buyNext() {
+    if (!canBuyNext()) return false;
+    coins -= kMaterials[unlocked + 1].cost;
+    unlocked++;
+    equipped = unlocked;
+    return true;
+  }
+  bool equip(int idx) {
+    if (idx < 0 || idx > unlocked) return false;
+    equipped = idx;
+    return true;
+  }
+};
+// Recompensas em moedas (sem dinheiro real, sem anuncios).
+static constexpr int kCoinsGoal = 10;
+static constexpr int kCoinsWin = 50;
+static constexpr int kCoinsDraw = 20;
+static constexpr int kCoinsComplete = 30;
+static constexpr int kCoinsCleanSheet = 25;
+static constexpr int kCoinsHatTrick = 30;
+
 // Peteleco: impulso direto no botao. dir normalizada, power 0..1.
-inline float flick(Body& b, float dirX, float dirZ, float power) {
+// Material afeta forca (ate +12%) e precisao (curva de resposta da puxada).
+inline float flick(Body& b, float dirX, float dirZ, float power, int materialIdx = 0) {
   float len = std::hypot(dirX, dirZ);
   if (len == 0) len = 1;
-  float v = 0.35f + std::max(0.0f, std::min(1.0f, power)) * 2.75f;
+  const Material& mat = materialAt(materialIdx);
+  float shaped = std::pow(std::max(0.0f, std::min(1.0f, power)),
+                          1.18f - mat.precision * 0.035f);
+  float v = (0.35f + shaped * 2.75f) * (0.94f + mat.power * 0.02f);
   b.vx = (dirX / len) * v;
   b.vz = (dirZ / len) * v;
   return v;
@@ -131,6 +195,8 @@ inline bool collideCircles(Match& m, Body& a, Body& b) {
   float rel = rvx * nx + rvz * nz;
   if (rel >= 0) return true;
   recordImpact(m, (a.x + b.x) * 0.5f, (a.z + b.z) * 0.5f, -rel, a.isBall || b.isBall);
+  if (a.isBall && !b.isBall) m.lastTouchTeam = b.team;
+  if (b.isBall && !a.isBall) m.lastTouchTeam = a.team;
   float restitution = (a.isBall || b.isBall) ? 0.88f : 0.82f;
   float j = -(1.0f + restitution) * rel / totalInv;
   a.vx -= j * nx / a.mass; a.vz -= j * nz / a.mass;
@@ -167,7 +233,8 @@ inline bool collideCircleBlock(Match& m, Body& c, Body& gk) {
   float rel = (c.vx - gk.vx) * nx + (c.vz - gk.vz) * nz;
   if (rel >= 0) return true;
   recordImpact(m, closestX, closestZ, -rel, c.isBall);
-  float restitution = c.isBall ? 0.86f : 0.80f;
+  if (c.isBall) m.lastTouchTeam = gk.team;
+  float restitution = (c.isBall ? 0.80f : 0.76f) + materialAt(m.material[gk.team]).defense * 0.012f;
   float j = -(1.0f + restitution) * rel / totalInv;
   c.vx += j * nx / c.mass; c.vz += j * nz / c.mass;
   gk.vx -= j * nx / gk.mass; gk.vz -= j * nz / gk.mass;
@@ -243,7 +310,16 @@ inline int step(Match& m, float dt) {
       {-Field::kGoalHalfWidth, Field::kHalfLength}, {Field::kGoalHalfWidth, Field::kHalfLength}};
   for (int s = 0; s < sub; s++) {
     for (auto& b : m.bodies) {
-      float f = b.isBall ? ballFriction : friction;
+      float slideMul = b.isBall ? 1.0f
+                                : 0.82f + materialAt(m.material[b.team]).slide * 0.045f;
+      float f = b.isBall ? ballFriction : std::exp(-1.15f * h / slideMul);
+      (void)friction;
+      if (b.isBall && m.lastTouchTeam >= 0 && std::fabs(b.spin) > 0.05f) {
+        // Efeito/curva: aceleracao lateral proporcional ao giro da bola-disco.
+        float curve = materialAt(m.material[m.lastTouchTeam]).curve * 0.006f;
+        b.vx += -b.vz * b.spin * curve * h * 60.0f * 0.016f;
+        b.vz += b.vx * b.spin * curve * h * 60.0f * 0.016f;
+      }
       b.vx *= f; b.vz *= f;
       if (speed(b) < 0.008f) { b.vx = 0; b.vz = 0; }
       b.x += b.vx * h; b.z += b.vz * h;
@@ -291,7 +367,7 @@ inline int aiShot(Match& m, Rng&& rng01) {
   float c = std::cos(err), s = std::sin(err);
   float rx = sx * c - sz * s, rz = sx * s + sz * c;
   float power = std::max(0.18f, std::min(0.92f, 0.22f + dist * 0.5f + dl * 0.12f));
-  flick(*disc, rx, rz, power);
+  flick(*disc, rx, rz, power, m.material[kAi]);
   return disc->id;
 }
 

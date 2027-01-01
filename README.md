@@ -62,6 +62,21 @@ controles.
   nos três modos e para os dois jogadores.
 - **Animações**: confetes e rede balançando no gol, placar pulsando, anéis e
   partículas nos impactos botão-bola e botão-botão.
+- **Realidade mista (v0.3.0)**: no menu, alterne entre VR completo e
+  realidade mista (passthrough do Quest 3): a mesa virtual fica sobre o
+  ambiente real. Se o headset não suportar, o menu avisa e o jogo segue em VR.
+- **Progressão de materiais**: comece com botões de **plástico** e desbloqueie
+  madeira (150), bronze (400), prata (900), ouro (1.800), platina (3.500),
+  diamante (6.500) e titânio (11.000) com moedas ganhas jogando — gol 10,
+  vitória 50, empate 20, partida completa 30, não sofrer gol 25, três gols
+  30. Sem compra com dinheiro real e sem anúncios. Cada material tem
+  atributos (força, precisão, deslize, defesa e efeito) visíveis na tela
+  **Coleção de botões** do menu, onde você desbloqueia e equipa; o visual dos
+  botões muda com o material. Moedas e desbloqueios ficam salvos no aparelho.
+  Equilíbrio: o efeito máximo é pequeno (titânio chuta ~15% mais forte que
+  plástico); contra a IA ela usa o mesmo material que você, e no modo dois
+  jogadores a diferença efetiva é limitada a 2 níveis, com o material de cada
+  um visível nos botões.
 
 ## Instalar no Quest (modo desenvolvedor / sideload)
 

@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include "physics.hpp"
 
 using namespace fb;
@@ -133,6 +134,30 @@ int main() {
     }
     assert(sawImpact);
   }
-  std::printf("OK: 11 testes de fisica (C++) passaram\n");
+  {  // 12. Progressao: ordem, custos crescentes, compra sequencial e equipar
+    assert(std::string(kMaterials[0].name) == "PLASTICO");
+    assert(std::string(kMaterials[7].name) == "TITANIO");
+    for (int i = 1; i < kMaterialCount; i++)
+      assert(kMaterials[i].cost > kMaterials[i-1].cost);
+    Progression pr;
+    assert(pr.coins == 0 && pr.unlocked == 0 && pr.equipped == 0);
+    assert(!pr.buyNext());
+    pr.earn(kCoinsGoal * 5 + kCoinsWin + kCoinsComplete);  // 130
+    assert(!pr.canBuyNext());
+    pr.earn(20);  // 150 = madeira
+    assert(pr.buyNext() && pr.unlocked == 1 && pr.equipped == 1 && pr.coins == 0);
+    assert(!pr.equip(2) && pr.equip(0) && pr.equipped == 0);
+  }
+  {  // 13. Atributos afetam sem quebrar: titanio chuta mais forte que plastico,
+        // mas dentro de ~20%; multiplayer limita diferenca a 2 niveis.
+    Body a, b;
+    float va = flick(a, 0, -1, 0.8f, 0);
+    float vb = flick(b, 0, -1, 0.8f, 7);
+    assert(vb > va && vb < va * 1.25f);
+    assert(effectiveMaterial(7, 0, true) == 2);
+    assert(effectiveMaterial(7, 0, false) == 7);
+    assert(effectiveMaterial(1, 7, true) == 1);
+  }
+  std::printf("OK: 13 testes de fisica/progressao (C++) passaram\n");
   return 0;
 }
