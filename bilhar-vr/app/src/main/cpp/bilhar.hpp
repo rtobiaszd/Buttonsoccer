@@ -73,7 +73,8 @@ struct ShotEvents {
   int cushionsBeforeSecond = -1;  // tabelas antes do 2o contato (carambola)
   float maxImpact = 0;            // maior impacto bola-bola (m/s relativo)
   struct Impact { float x, z, strength; };
-  std::vector<Impact> impacts;
+  std::vector<Impact> impacts;         // bola-bola (limpos a cada passo)
+  std::vector<Impact> cushionImpacts;  // bola-tabela idem, p/ som/haptico
   void clear() { *this = ShotEvents(); }
 };
 
@@ -206,15 +207,19 @@ struct Table {
         continue;
       }
       // Tabelas (com boca das cacapas liberada nos cantos/meio)
+      // Retorna a velocidade de chegada na tabela (0 = nao bateu).
       auto cushion = [&](float& pos, float& vel, float limit) {
-        if (pos < -limit) { pos = -limit; if (vel < 0) { vel = -vel * kCushionRest; return true; } }
-        if (pos > limit) { pos = limit; if (vel > 0) { vel = -vel * kCushionRest; return true; } }
-        return false;
+        if (pos < -limit) { pos = -limit; if (vel < 0) { float s = -vel; vel = s * kCushionRest; return s; } }
+        if (pos > limit) { pos = limit; if (vel > 0) { float s = vel; vel = -s * kCushionRest; return s; } }
+        return 0.0f;
       };
-      bool hit = false;
-      hit |= cushion(b.x, b.vx, kHalfW - kBallR);
-      hit |= cushion(b.z, b.vz, kHalfL - kBallR);
-      if (hit && b.id == 0 && shotActive) ev.cushions++;
+      float cushionSpeed = std::max(cushion(b.x, b.vx, kHalfW - kBallR),
+                                    cushion(b.z, b.vz, kHalfL - kBallR));
+      if (cushionSpeed > 0) {
+        if (b.id == 0 && shotActive) ev.cushions++;
+        if (shotActive && cushionSpeed > 0.30f)
+          ev.cushionImpacts.push_back({b.x, b.z, cushionSpeed});
+      }
     }
     // Colisoes bola-bola (massas iguais, elasticas com restituicao)
     for (size_t i = 0; i < balls.size(); i++) {

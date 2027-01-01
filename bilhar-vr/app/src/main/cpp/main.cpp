@@ -6,6 +6,7 @@
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <aaudio/AAudio.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
 #include <ifaddrs.h>
@@ -22,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "audio.hpp"
 #include "bilhar.hpp"
 #include "camera.hpp"
 #include "shop.hpp"
@@ -85,6 +87,15 @@ struct Game {
   void pulse(int hand, float amplitude, float durationSec) {
     pulses.push_back({hand, amplitude, durationSec});
   }
+  // Som sintetizado (audio.hpp): eventos pendentes para o XrApp tocar.
+  struct SoundEvent { bvaudio::Sound kind; float strength; };
+  std::vector<SoundEvent> sounds;
+  void sound(bvaudio::Sound kind, float strength = 0.5f) {
+    sounds.push_back({kind, strength});
+  }
+  // Respiro entre cliques/baques e controle das bolas ja ouvidas caindo.
+  double lastClackAt = 0, lastCushionAt = 0;
+  size_t pocketedHeard = 0;
 
   bool isGuest() const { return role == kGuest; }
   int myTurnIndex() const { return isGuest() ? 1 : 0; }
@@ -205,17 +216,23 @@ struct Game {
     // Giz equipado: bonus pequeno de efeito (teto +5%, ver shop.hpp).
     spin_ = std::max(-1.0f, std::min(1.0f, spin_ * (1.0f + prog.chalkSpinBonus())));
     if (role == kGuest) {
-      if (!guestConnected) { message = "AGUARDANDO CONEXAO COM A SALA"; return; }
+      if (!guestConnected) {
+        message = "AGUARDANDO CONEXAO COM A SALA";
+        sound(bvaudio::kError);
+        return;
+      }
       char buf[128];
       snprintf(buf, sizeof(buf), "BVSHOT %.4f %.4f %.3f %.3f", dx, dz, power_, spin_);
       udp.sendPeer(buf);
       phase = kMoving;
       pulse(hand, 0.4f + power_ * 0.5f, 0.08f);
+      sound(bvaudio::kCueHit, power_);
       return;
     }
     match.table.shoot(dx, dz, power_, spin_, prog.powerScale());
     phase = kMoving;
     pulse(hand, 0.35f + power_ * 0.6f, 0.07f + power_ * 0.08f);
+    sound(bvaudio::kCueHit, power_);
     message = "TACADA!";
   }
 
@@ -227,12 +244,14 @@ struct Game {
     std::string msg = match.resolveShot();
     message = msg;
     if (pocketedObjs > 0) pulse(-1, 0.8f, 0.16f);
+    if (msg.rfind("FALTA", 0) == 0) sound(bvaudio::kFoul);
     // Moedas so pela propria tacada (nao pela da IA/do outro jogador).
     // Guest nao credita aqui: a fisica e do host (limite conhecido).
     bool mine = role != kGuest && shooter == myTurnIndex();
     bool caromPoint = match.table.mode == bv::kCarom &&
                       match.score[shooter] > 0 &&
                       match.score[0] + match.score[1] > beforeScore;
+    if (caromPoint && !match.over) sound(bvaudio::kPoint);
     if (mine) {
       int reward = bv::shotReward(pocketedObjs, caromPoint);
       if (reward > 0) {
@@ -249,6 +268,9 @@ struct Game {
                    "partida/vitoria");
       }
       if (match.winner == myTurnIndex()) pulse(-1, 1.0f, 0.35f);
+      sound(match.winner < 0 ? bvaudio::kPoint
+            : match.winner == myTurnIndex() ? bvaudio::kWin
+                                            : bvaudio::kLose);
     } else if (role == kVsAi && match.turn == 1) {
       phase = kAiWait;
       aiTimer = 1.1f;
@@ -266,6 +288,7 @@ struct Game {
     bv::AiShot s = bv::aiChooseShot(match, err(rng));
     match.table.shoot(s.dx, s.dz, s.power, 0, 1.0f);
     phase = kMoving;
+    sound(bvaudio::kCueHit, s.power);
     message = "IA TAQUOU";
   }
 
@@ -314,6 +337,7 @@ struct Game {
       if (guestConnected) return;
     }
     lastSeqSeen = seq;
+    bool wasOver = match.over;
     p += used;
     if (match.table.mode != mode || match.table.balls.size() != count)
       match.start(mode);
@@ -332,11 +356,19 @@ struct Game {
       bool wasActive = b.active;
       b.number = num; b.x = x; b.z = z; b.active = active != 0;
       b.vx = b.vz = 0;
-      if (wasActive && !b.active && num != 0) spawnPocketFx(renderX[i], renderZ[i]);
+      if (wasActive && !b.active && num != 0) {
+        spawnPocketFx(renderX[i], renderZ[i]);
+        sound(bvaudio::kPocket, 0.8f);
+      }
+      if (wasActive && !b.active && num == 0) sound(bvaudio::kPocket, 0.35f);
       if (!wasActive && b.active) { renderX[i] = x; renderZ[i] = z; }
     }
     const char* bar = std::strchr(p, '|');
     if (bar && bar[1]) message = bar + 1;
+    if (match.over && !wasOver)
+      sound(match.winner < 0 ? bvaudio::kPoint
+            : match.winner == myTurnIndex() ? bvaudio::kWin
+                                            : bvaudio::kLose);
     bool first = !guestConnected;
     guestConnected = true;
     lastPeerPacket = nowSec();
@@ -362,6 +394,7 @@ struct Game {
           if (isNew) {
             message = "OUTRO QUEST CONECTOU. SUA VEZ!";
             pulse(-1, 0.7f, 0.15f);
+            sound(bvaudio::kPoint);
           }
           sendState();
         } else if (msg.rfind("BVSHOT", 0) == 0 && match.turn == 1 && phase == kAim &&
@@ -371,6 +404,7 @@ struct Game {
             match.table.shoot(dx, dz, std::max(0.0f, std::min(1.0f, pw)),
                               std::max(-1.0f, std::min(1.0f, sp)), 1.0f);
             phase = kMoving;
+            sound(bvaudio::kCueHit, std::max(0.0f, std::min(1.0f, pw)));
             message = "OUTRO JOGADOR TAQUOU";
             lastPeerPacket = now;
           }
@@ -451,14 +485,31 @@ struct Game {
     }
     if (phase == kMoving) {
       bool finished = match.table.step(dt);
+      float strongestClack = 0, strongestCushion = 0;
       for (auto& im : match.table.ev.impacts) {
         spawnImpactFx(im.x, im.z, im.strength);
+        strongestClack = std::max(strongestClack, im.strength);
         if (im.strength > 0.8f) pulse(-1, std::min(0.7f, im.strength * 0.22f), 0.05f);
       }
       match.table.ev.impacts.clear();
-      for (int n : match.table.ev.pocketed) {
-        (void)n;
-        // Posicao aproximada: ultima posicao renderizada da bola some no sync.
+      for (auto& im : match.table.ev.cushionImpacts)
+        strongestCushion = std::max(strongestCushion, im.strength);
+      match.table.ev.cushionImpacts.clear();
+      // Som do choque mais forte do passo, com respiro p/ nao virar metralhadora.
+      if (strongestClack > 0 && now - lastClackAt > 0.055) {
+        lastClackAt = now;
+        sound(bvaudio::kBallClack, std::min(1.0f, strongestClack / 3.2f));
+      }
+      if (strongestCushion > 0 && now - lastCushionAt > 0.09) {
+        lastCushionAt = now;
+        sound(bvaudio::kCushion, std::min(1.0f, strongestCushion / 3.0f));
+      }
+      // Bola caiu: som na hora (a lista zera a cada tacada).
+      if (match.table.ev.pocketed.size() < pocketedHeard)
+        pocketedHeard = match.table.ev.pocketed.size();
+      while (pocketedHeard < match.table.ev.pocketed.size()) {
+        int n = match.table.ev.pocketed[pocketedHeard++];
+        sound(bvaudio::kPocket, n == 0 ? 0.35f : 0.85f);
       }
       syncRender(true);
       if (finished) {
@@ -637,6 +688,8 @@ struct App {
             if (in.triggerPressed) {
               game.pulse(h, 0.5f, 0.05f);
               int a = items[i].action;
+              game.sound(a == 7 && !passthroughAvailable ? bvaudio::kError
+                                                          : bvaudio::kClick);
               game.localIp = localIpAddress();
               if (a >= 0 && a <= 2) game.startMatch(a, kVsAi);
               else if (a == 3) game.startMatch(bv::kFree, kSolo);
@@ -671,6 +724,7 @@ struct App {
         if (in.secondaryPressed || in.triggerPressed) {
           game.screen = kMenu;
           game.message = "ESCOLHA UM MODO";
+          game.sound(bvaudio::kClick);
         }
         continue;
       }
@@ -680,9 +734,11 @@ struct App {
           if (!shopConfirmId.empty()) {
             shopConfirmId.clear();
             game.message = "COMPRA CANCELADA";
+            game.sound(bvaudio::kClick);
           } else {
             game.screen = kMenu;
             game.message = "ESCOLHA UM MODO";
+            game.sound(bvaudio::kClick);
           }
           return;
         }
@@ -698,6 +754,7 @@ struct App {
                 shopConfirmId.clear();
                 game.message = std::string("LOJA: ") + bv::shopCategoryName(c);
                 game.pulse(h, 0.4f, 0.04f);
+                game.sound(bvaudio::kClick);
                 return;
               }
             }
@@ -717,16 +774,19 @@ struct App {
               shopConfirmId.clear();
               game.message = std::string("EQUIPADO: ") + it.name;
               game.pulse(h, 0.5f, 0.05f);
+              game.sound(bvaudio::kClick);
             } else if (it.category == bv::kCatCue &&
                        it.variant > game.prog.unlocked + 1) {
               shopConfirmId.clear();
               game.message = "DESBLOQUEIE O TACO ANTERIOR PRIMEIRO";
               game.pulse(h, 0.25f, 0.08f);
+              game.sound(bvaudio::kError);
             } else if (game.prog.coins < it.price) {
               shopConfirmId.clear();
               game.message = "MOEDAS INSUFICIENTES: FALTAM " +
                              std::to_string(it.price - game.prog.coins);
               game.pulse(h, 0.25f, 0.08f);
+              game.sound(bvaudio::kError);
             } else if (shopConfirmId != it.id) {
               // 1o clique arma a confirmacao; nada e debitado ainda.
               shopConfirmId = it.id;
@@ -734,6 +794,7 @@ struct App {
                              std::to_string(it.price) +
                              " MOEDAS? CLIQUE DE NOVO (B CANCELA)";
               game.pulse(h, 0.4f, 0.04f);
+              game.sound(bvaudio::kClick);
             } else {
               // 2o clique no mesmo item confirma a compra validada.
               bv::BuyResult res = game.prog.buy(it.id);
@@ -743,9 +804,11 @@ struct App {
                 game.message = "COMPRADO E EQUIPADO: " + std::string(it.name) +
                                "  SALDO " + std::to_string(game.prog.coins);
                 game.pulse(h, 0.9f, 0.18f);
+                game.sound(bvaudio::kBuy);
               } else {
                 game.message = "COMPRA NAO REALIZADA";
                 game.pulse(h, 0.25f, 0.08f);
+                game.sound(bvaudio::kError);
               }
             }
             return;
@@ -777,6 +840,7 @@ struct App {
           game.aimStartZ = game.aimCurZ = pz;
           game.power = 0;
           game.pulse(h, 0.3f, 0.03f);
+          game.sound(bvaudio::kChalk);
           game.message = "PUXE O TACO E SOLTE O GATILHO";
         }
       }
@@ -794,6 +858,7 @@ struct App {
           game.power = 0;
           if (pw < 0.04f) {
             game.pulse(h, 0.2f, 0.03f);
+            game.sound(bvaudio::kError);
             game.message = "TACADA CANCELADA. PUXE MAIS";
           } else {
             game.localShoot(dx, dz, pw, sp, h);
@@ -1134,8 +1199,9 @@ struct App {
         "GRIP OU A/X: REINICIA A PARTIDA",
         "B/Y: VOLTA AO MENU",
         "2 JOGADORES: MESMA REDE WI-FI",
+        "SOM SINTETIZADO: TACADA, BOLAS, CACAPA",
     };
-    for (int i = 0; i < 11; i++)
+    for (int i = 0; i < 12; i++)
       fitText(r, lines[i], W(0, 1.68f - i * 0.115f, kMenuZ), 1.80f, 0.055f,
               {0.88f, 0.92f, 0.97f});
     r.text("GATILHO OU B/Y: VOLTAR", W(0, 0.34f, kMenuZ), 0.052f,
@@ -1280,8 +1346,48 @@ struct Swapchain {
   GLuint depthRb = 0;
 };
 
+// Saida de audio AAudio (48 kHz estereo float). Falha aqui nao derruba o
+// jogo: sem stream, os sons sao apenas descartados.
+struct AudioPlayer {
+  bvaudio::Mixer mixer;
+  AAudioStream* stream = nullptr;
+  static aaudio_data_callback_result_t onData(AAudioStream* stream, void* user,
+                                              void* data, int32_t frames) {
+    auto* self = (AudioPlayer*)user;
+    int channels = AAudioStream_getChannelCount(stream);
+    int rate = AAudioStream_getSampleRate(stream);
+    self->mixer.render((float*)data, frames, channels, rate);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+  }
+  bool start() {
+    AAudioStreamBuilder* builder = nullptr;
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) return false;
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setChannelCount(builder, 2);
+    AAudioStreamBuilder_setSampleRate(builder, 48000);
+    AAudioStreamBuilder_setDataCallback(builder, onData, this);
+    aaudio_result_t r = AAudioStreamBuilder_openStream(builder, &stream);
+    AAudioStreamBuilder_delete(builder);
+    if (r != AAUDIO_OK || !stream) { stream = nullptr; return false; }
+    if (AAudioStream_requestStart(stream) != AAUDIO_OK) {
+      AAudioStream_close(stream); stream = nullptr; return false;
+    }
+    return true;
+  }
+  void stop() {
+    if (!stream) return;
+    AAudioStream_requestStop(stream);
+    AAudioStream_close(stream);
+    stream = nullptr;
+  }
+};
+
 struct XrApp {
   App app;
+  AudioPlayer audio;
   XrInstance instance = XR_NULL_HANDLE;
   XrSystemId system = XR_NULL_SYSTEM_ID;
   XrSession session = XR_NULL_HANDLE;
@@ -1429,6 +1535,7 @@ struct XrApp {
     if (hasPassthrough) initPassthrough();
     glGenFramebuffers(1, &framebuffer);
     app.game.localIp = localIpAddress();
+    if (!audio.start()) LOGE("Audio indisponivel; seguindo sem som");
     return true;
   }
 
@@ -1717,6 +1824,8 @@ struct XrApp {
       }
     }
     app.game.pulses.clear();
+    for (auto& ev : app.game.sounds) audio.mixer.play(ev.kind, ev.strength);
+    app.game.sounds.clear();
 
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView layerViews[2]{};
@@ -1790,6 +1899,7 @@ struct XrApp {
   }
 
   void shutdown() {
+    audio.stop();
     app.game.udp.close();
     if (passthroughLayer != XR_NULL_HANDLE && destroyPassthroughLayer)
       destroyPassthroughLayer(passthroughLayer);

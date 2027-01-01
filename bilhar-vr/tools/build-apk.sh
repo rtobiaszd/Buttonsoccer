@@ -41,7 +41,7 @@ fi
   -L "$PARENT/third_party/openxr/lib/arm64-v8a" -lopenxr_loader \
   "$SYS/usr/lib/aarch64-linux-android/libc++_static.a" \
   "$SYS/usr/lib/aarch64-linux-android/libc++abi.a" \
-  -landroid -llog -lEGL -lGLESv3 -lm -ldl \
+  -landroid -llog -laaudio -lEGL -lGLESv3 -lm -ldl \
   -o build/lib/arm64-v8a/libmain.so
 "$BIN/llvm-objcopy" --strip-all build/lib/arm64-v8a/libmain.so
 cp "$LOADER" build/lib/arm64-v8a/

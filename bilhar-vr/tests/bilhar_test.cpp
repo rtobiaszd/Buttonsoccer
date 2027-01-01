@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include "audio.hpp"
 #include "bilhar.hpp"
 #include "camera.hpp"
 #include "shop.hpp"
@@ -350,6 +351,70 @@ int main() {
     fails += check(std::fabs(normalizeAngle(cam3.target)) < 1e-6f &&
                        std::fabs(cam3.target - cam3.yaw) <= kPi + 1e-6f,
                    "giro: reset pelo caminho curto");
+  }
+  // ---- Som sintetizado (audio.hpp) + eventos de tabela ----
+  {
+    using namespace bvaudio;
+    const Sound all[] = {kClick, kChalk, kCueHit, kBallClack, kCushion,
+                         kPocket, kPoint, kFoul, kWin, kLose, kBuy, kError};
+    bool scoresOk = true;
+    for (Sound snd : all) {
+      auto notes = scoreFor(snd, 1.0f);
+      if (notes.empty()) scoresOk = false;
+      for (const Note& n : notes)
+        if (!(n.freq > 0 && n.freqEnd > 0 && n.duration > 0 &&
+              n.amplitude > 0 && n.amplitude <= 0.65f && n.delay >= 0 &&
+              n.delay + n.duration < 2.0f))
+          scoresOk = false;
+    }
+    fails += check(scoresOk, "som: partituras validas e curtas");
+    fails += check(scoreFor(kCueHit, 1.0f)[0].amplitude >
+                       scoreFor(kCueHit, 0.0f)[0].amplitude &&
+                       scoreFor(kCueHit, 9.0f)[0].amplitude ==
+                           scoreFor(kCueHit, 1.0f)[0].amplitude,
+                   "som: tacada mais forte = mais alta, forca grampeada");
+    fails += check(scoreFor(kBallClack, 0.8f)[0].freq >
+                       scoreFor(kCushion, 0.8f)[0].freq * 5,
+                   "som: clique bola-bola bem mais agudo que o baque da tabela");
+    fails += check(scoreFor(kPocket, 0.8f).size() >= 3 &&
+                       scoreFor(kPocket, 0.8f).back().delay > 0,
+                   "som: cacapa tem clique + baques atrasados");
+    // Mixer: silencio antes, som durante, limitado a +-1, silencio depois.
+    Mixer mixer;
+    float buf[480 * 2];
+    mixer.render(buf, 480, 2, 48000);
+    bool silent = true;
+    for (float v : buf) if (v != 0.0f) silent = false;
+    fails += check(silent, "som: mixer em silencio sem eventos");
+    mixer.play(kBallClack, 1.0f);
+    mixer.play(kPocket, 1.0f);
+    mixer.play(kWin);
+    float peak = 0;
+    for (int chunk = 0; chunk < 200; chunk++) {
+      mixer.render(buf, 480, 2, 48000);
+      for (float v : buf) peak = std::max(peak, std::fabs(v));
+    }
+    fails += check(peak > 0.1f && peak <= 1.0f,
+                   "som: mixer audivel e limitado a +-1");
+    mixer.render(buf, 480, 2, 48000);
+    silent = true;
+    for (float v : buf) if (v != 0.0f) silent = false;
+    fails += check(silent, "som: mixer volta ao silencio");
+    // Tabela gera evento com forca (para o baque) sem quebrar a contagem
+    // de tabelas da branca usada na carambola.
+    Match m; m.start(kCarom);
+    m.table.shoot(-1, 0.15f, 0.9f, 0);  // branca na tabela lateral livre
+    bool sawCushionImpact = false;
+    for (int i = 0; i < 60 * 10 && !sawCushionImpact; i++) {
+      m.table.step(1.0f / 60.0f);
+      if (!m.table.ev.cushionImpacts.empty() &&
+          m.table.ev.cushionImpacts[0].strength > 0.3f)
+        sawCushionImpact = true;
+      m.table.ev.cushionImpacts.clear();
+      m.table.ev.impacts.clear();
+    }
+    fails += check(sawCushionImpact && m.table.ev.cushions >= 1,
+                   "tabela: evento de impacto com forca + contagem da branca");
   }
   std::printf("%s: %d testes passaram, %d falhas\n", fails ? "FALHA" : "OK", passed, fails);
   return fails ? 1 : 0;

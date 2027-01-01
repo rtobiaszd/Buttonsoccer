@@ -67,6 +67,15 @@ impactos, proporcional à força.
   45 graus**. Durante a tacada, esquerda/direita continua sendo o
   **efeito** e o giro congela. Só a mesa gira (painéis ficam na frente)
   e é vista local: no modo dois jogadores cada um gira a sua.
+- **Som sintetizado (v0.4.0)**: nenhum asset nem custo — estalo da
+  tacada proporcional à força (sua, da IA e do outro jogador), clique
+  fenolico bola-bola e baque grave da tabela pelo choque mais forte de
+  cada passo (com respiro para não virar metralhadora na saída), bola
+  caindo na caçapa na hora (clique + baques), giz ao puxar o taco,
+  ponto de carambola, falta, vitória/derrota, clique de menu, compra e
+  erro na loja. Quem entra como convidado ouve a caçapa e o fim de jogo
+  pelo estado do host. Saída AAudio 48 kHz; se o áudio falhar, o jogo
+  segue sem som.
 - **Menu e HUD (v0.3.0)**: menu principal organizado (jogar, sala 2P,
   loja, giro da mesa, realidade mista, ajuda) com botões grandes,
   destaque ao apontar e estado selecionado/indisponível visível; tela
@@ -165,6 +174,8 @@ g++ -std=c++17 -I app/src/main/cpp tests/bilhar_test.cpp -o /tmp/bilhar_test
 
 - `app/src/main/cpp/bilhar.hpp` — física das bolas, regras dos 4 modos,
   IA e materiais de taco (puro, testável no host).
+- `app/src/main/cpp/audio.hpp` — som sintetizado (partituras + mixer
+  SPSC sem trava, puro e testável); saída AAudio em `main.cpp`.
 - `app/src/main/cpp/shop.hpp` — catálogo da loja, carteira/inventário,
   compra validada, economia, save compatível e o ponto de integração
   futuro de pacotes de moedas (desligado).
@@ -174,7 +185,8 @@ g++ -std=c++17 -I app/src/main/cpp tests/bilhar_test.cpp -o /tmp/bilhar_test
 - `tests/bilhar_test.cpp` — testes de física/regras/loja/economia/save.
 - `tools/build-apk.sh` — build do APK sem Gradle.
 
-Package `com.rtzd.bilhar.vr`, versão 0.3.0 (versionCode 4), com loja
-interna, giro ao redor da mesa e menu/HUD novos. Ainda não testado num
-headset de verdade: altura da mesa, sensação da tacada, zoom,
-passthrough e descoberta na rede aguardam o teste nos dois Quest.
+Package `com.rtzd.bilhar.vr`, versão 0.4.0 (versionCode 5), com loja
+interna, giro ao redor da mesa, menu/HUD e som sintetizado. Ainda não
+testado num headset de verdade: altura da mesa, sensação da tacada,
+volume/timbre do som, zoom, passthrough e descoberta na rede aguardam
+o teste nos dois Quest.
