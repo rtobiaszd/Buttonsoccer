@@ -1,0 +1,133 @@
+# Futebol de Botão VR (APK para Meta Quest)
+
+Protótipo VR imersivo de futebol de botão para Meta Quest 3 (e Quest 2/3S/Pro),
+feito para instalar direto no headset pelo modo desenvolvedor (sideload),
+**sem publicar na loja, sem servidor externo e sem custos**.
+
+É a conversão do protótipo WebXR (`futebol-botao-vr/`) para **OpenXR nativo
+(C++ + OpenGL ES 3)**, reaproveitando a mesma física e os mesmos parâmetros.
+
+## Modos de jogo
+
+No menu dentro do VR, aponte o controle e aperte o gatilho:
+
+1. **Jogar contra a IA** — você é o time azul; a IA joga com o vermelho.
+2. **Criar sala (2 jogadores)** — este Quest hospeda a partida na rede local.
+3. **Entrar na sala** — este Quest procura a partida criada pelo outro.
+
+### Como jogar de dois (dois Quest na mesma rede Wi-Fi)
+
+1. Conecte os **dois Quest na mesma rede Wi-Fi** (mesma rede, sem isolamento
+   de clientes/AP isolation no roteador).
+2. Instale o APK nos dois headsets (passos abaixo).
+3. No primeiro Quest, abra o jogo e escolha **Criar sala**. A tela mostra
+   "aguardando o outro Quest" e o IP dele.
+4. No segundo Quest, abra o jogo e escolha **Entrar na sala**. Ele encontra
+   a partida sozinho por descoberta na rede local (broadcast UDP, porta
+   47777) e entra. Não precisa digitar código nem IP.
+5. Quem hospeda joga de **azul** e começa; quem entrou joga de **vermelho**
+   e vê a mesa virada, com o time dele perto, igual a sentar do outro lado.
+6. Os turnos alternam a cada peteleco. Depois do gol, as peças voltam para
+   o lugar e a saída é de quem sofreu o gol.
+7. **Grip ou botão A/X**: reinicia a partida (quem entrou pede o reinício
+   ao anfitrião). **Botão B/Y**: volta ao menu e desconecta.
+
+A física roda no Quest anfitrião (autoritativa) e o estado (posições,
+velocidades, placar, turno) é enviado 30 vezes por segundo para o outro
+headset, que só envia a intenção do chute. Se a conexão cair, quem entrou
+volta a procurar a sala e o anfitrião volta a anunciar, mantendo o placar.
+
+### Como dar o peteleco
+
+Aponte o raio do controle para um botão do seu time, **segure o gatilho,
+puxe para trás e solte**. A seta mostra direção e força (verde → vermelho);
+força máxima com ~42 cm de puxada no plano da mesa. Puxada muito curta
+(< 3,5 cm) cancela o chute.
+
+## Instalar no Quest (modo desenvolvedor / sideload)
+
+Você precisa de uma conta de desenvolvedor Meta (gratuita) e de um computador.
+Nunca passe sua senha para ninguém: o login é feito por você, nos aplicativos
+oficiais.
+
+1. **Conta de desenvolvedor**: entre com sua conta Meta no painel de
+   desenvolvedor da Meta Horizon, crie uma organização/equipe e conclua a
+   verificação da conta, se pedida.
+2. **Ligar o modo desenvolvedor**: no celular, abra o aplicativo Meta
+   Horizon, toque no ícone do headset, selecione seu Quest, entre em
+   *Configurações do headset → Modo desenvolvedor* e ligue a chave.
+3. **Conectar no computador**: ligue o Quest ao computador com um cabo USB-C
+   de dados. Dentro do headset, aceite a depuração USB ("sempre permitir
+   deste computador", se quiser).
+4. **Instalar o APK**, de um destes jeitos:
+   - **Meta Quest Developer Hub** (Windows/macOS): faça login com sua conta
+     de desenvolvedor, confirme que o headset aparece ativo no gerenciador
+     de dispositivos e arraste o arquivo `futebol-botao-vr.apk` para ele
+     (ou use a opção de adicionar build).
+   - **adb** (Android platform-tools): `adb install -r futebol-botao-vr.apk`
+5. **Abrir o jogo**: no Quest, abra a biblioteca de aplicativos e filtre por
+   **Fontes desconhecidas** (Unknown Sources). O **Futebol de Botao VR**
+   aparece lá.
+6. **Atualizar**: instale o APK novo por cima (`adb install -r` ou arrastar
+   de novo no Developer Hub). A assinatura de protótipo é a mesma, então
+   atualiza sem desinstalar.
+7. **Desinstalar**: no Quest, em Configurações → Aplicativos, ou pelo
+   computador: `adb uninstall com.rtzd.futebolbotao.vr`.
+
+Repita a instalação no segundo Quest para jogar de dois.
+
+Dica de posicionamento: jogue em pé (ou sentado alto), olhando para a
+frente ao abrir o jogo — a mesa fica à sua frente, com o seu gol perto de
+você. Se a mesa ficar torta ou longe, segure o botão Meta/Oculus do
+controle para recentralizar a vista.
+
+## Compilar
+
+Sem Gradle e sem licenças pagas: clang do Android NDK + aapt2 + zipalign +
+apksigner.
+
+Pré-requisitos neste ambiente: Android SDK com `platforms/android-34`,
+`build-tools/34.0.0` e NDK 23.1.7779620 em `~/workspace/android-sdk`, e JDK 17
+em `~/workspace/jdk17` (ajuste `ANDROID_HOME`/`JAVA_HOME` se os seus forem
+outros).
+
+```sh
+./tools/build-apk.sh   # gera ./futebol-botao-vr.apk assinado e verificado
+```
+
+A primeira compilação cria uma chave de assinatura de protótipo em
+`signing/` (com a senha em `signing/password.txt`). **Não publique nem
+versione essa pasta** — ela está no `.gitignore`. Quem compilar do zero gera
+a própria chave; nesse caso, desinstale a versão anterior do Quest antes de
+instalar a nova (assinatura diferente não atualiza por cima).
+
+Testes da física (host, sem headset):
+
+```sh
+g++ -std=c++17 -O2 -I app/src/main/cpp tests/physics_test.cpp -o /tmp/fbtest && /tmp/fbtest
+```
+
+## Estrutura
+
+- `app/src/main/cpp/main.cpp` — OpenXR, cena, entrada dos controles, modos
+  de jogo e multiplayer local.
+- `app/src/main/cpp/physics.hpp` — física 2D (porte fiel do `physics.js`
+  do protótipo WebXR, mesmos parâmetros).
+- `app/src/main/cpp/render.hpp` — renderização OpenGL ES 3 mínima e texto.
+- `app/src/main/cpp/net.hpp` — UDP local: descoberta e sincronização.
+- `app/src/main/AndroidManifest.xml` — manifesto VR do Quest (OpenXR,
+  categoria VR, permissões de rede local).
+- `third_party/openxr/` — headers e loader OpenXR oficiais do Khronos
+  (Apache-2.0/MIT, ver `LICENSE-openxr-loader.txt`), versão 1.1.54.
+- `tools/build-apk.sh` — build completo do APK.
+- `tests/physics_test.cpp` — testes da física no host.
+
+## Limites conhecidos deste protótipo
+
+- Ainda não testado num Quest de verdade: altura da mesa (78 cm),
+  sensibilidade da puxada e desempenho precisam do teste no headset.
+- Sem hand tracking (o gesto é com o controle), sem som, sem faltas/lateral.
+- Multiplayer só na mesma rede local; roteador com isolamento de clientes
+  (comum em rede de convidados) bloqueia a descoberta.
+- Não é publicação na loja: é sideload para teste. Canal Alpha privado ou
+  loja são passos futuros, com nova decisão.

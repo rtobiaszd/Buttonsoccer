@@ -1,0 +1,17 @@
+# Assinatura e segredos: nunca versionar
+signing/
+*.keystore
+*.jks
+password.txt
+
+# Binarios e build
+*.apk
+*.aab
+build/
+*.o
+*.so
+
+# Temporarios
+*.tmp
+.DS_Store
+*.idsig
