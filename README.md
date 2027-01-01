@@ -246,3 +246,11 @@ g++ -std=c++17 -O2 -I app/src/main/cpp tests/physics_test.cpp -o /tmp/fbtest && 
   (comum em rede de convidados) bloqueia a descoberta.
 - Não é publicação na loja: é sideload para teste. Canal Alpha privado ou
   loja são passos futuros, com nova decisão.
+
+## Modelos 3D CC0 (v0.9.0)
+
+As arenas usam modelos 3D gratuitos CC0 da Mint (estádio na Arena Brasil,
+quarteirão urbano na Urbana, planeta com anel na Espacial e troféu ao lado
+da mesa), carregados dos assets do APK com fallback para o visual
+procedural. Fonte, licença e arquivos em `CREDITS.md`; conversão com
+`tools/convert-models.py`. APK v0.9.0/versionCode 13.

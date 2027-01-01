@@ -2,6 +2,7 @@
 // direcional simples e texto 3x5 desenhado como quads (sem fontes externas).
 #pragma once
 #include <GLES3/gl3.h>
+#include <android/asset_manager.h>
 #include <android/log.h>
 #include <cmath>
 #include <cstring>
@@ -72,6 +73,14 @@ struct Mesh {
   int indexCount = 0;
 };
 
+// Modelo 3D externo (.mesh, ver tools/convert-models.py): malha texturizada
+// CC0 carregada dos assets do APK. loaded=false => usar visual procedural.
+struct ModelMesh {
+  GLuint vbo = 0, ibo = 0, tex = 0;
+  int indexCount = 0;
+  bool loaded = false;
+};
+
 class Renderer {
  public:
   bool init() {
@@ -99,7 +108,25 @@ class Renderer {
         "precision mediump float;\n"
         "uniform vec3 uColor; uniform float uGamma; out vec4 oColor;\n"
         "void main(){ oColor = vec4(pow(uColor, vec3(uGamma)),1.0); }\n");
-    if (!program_ || !textProgram_) return false;
+    modelProgram_ = makeProgram(
+        "#version 300 es\n"
+        "layout(location=0) in vec3 aPos;\n"
+        "layout(location=1) in vec3 aNormal;\n"
+        "layout(location=2) in vec2 aUv;\n"
+        "uniform mat4 uModel; uniform mat4 uViewProj;\n"
+        "out vec3 vNormal; out vec2 vUv;\n"
+        "void main(){ vNormal = mat3(uModel) * aNormal; vUv = aUv;\n"
+        "  gl_Position = uViewProj * uModel * vec4(aPos,1.0); }\n",
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "in vec3 vNormal; in vec2 vUv;\n"
+        "uniform sampler2D uTex; uniform vec3 uTint; uniform float uGamma;\n"
+        "out vec4 oColor;\n"
+        "void main(){ vec3 n = normalize(vNormal);\n"
+        "  float diff = max(dot(n, normalize(vec3(0.35,0.85,0.4))), 0.0);\n"
+        "  vec3 c = texture(uTex, vUv).rgb * uTint * (0.42 + 0.68 * diff);\n"
+        "  oColor = vec4(pow(c, vec3(uGamma)), 1.0); }\n");
+    if (!program_ || !textProgram_ || !modelProgram_) return false;
     box_ = makeBox();
     cyl_ = makeCylinder(36);
     button_ = makeLathe({{0.0f,-0.5f},{0.80f,-0.5f},{1.0f,-0.15f},{0.90f,0.28f},{0.64f,0.5f},{0.0f,0.5f}}, 40);
@@ -220,8 +247,79 @@ class Renderer {
     glDisableVertexAttribArray(0);
   }
 
+  // Carrega .mesh dos assets (AAssetManager). Falha => loaded=false e o
+  // jogo segue com o visual procedural (fallback, sem cair).
+  ModelMesh loadModel(AAssetManager* assets, const char* path) {
+    ModelMesh m;
+    if (!assets) return m;
+    AAsset* a = AAssetManager_open(assets, path, AASSET_MODE_BUFFER);
+    if (!a) { LOGE("modelo ausente: %s", path); return m; }
+    size_t size = (size_t)AAsset_getLength(a);
+    std::vector<uint8_t> data(size);
+    bool ok = AAsset_read(a, data.data(), size) == (int)size;
+    AAsset_close(a);
+    if (!ok || size < 24 || std::memcmp(data.data(), "FBVM", 4) != 0) return m;
+    auto u32 = [&](size_t off) {
+      uint32_t v; std::memcpy(&v, data.data() + off, 4); return v;
+    };
+    uint32_t nVerts = u32(8), nIdx = u32(12), texW = u32(16), texH = u32(20);
+    size_t need = 24 + (size_t)nVerts * 32 + (size_t)nIdx * 4 +
+                  (size_t)texW * texH * 2;
+    if (need > size || nVerts == 0 || nIdx == 0) return m;
+    const uint8_t* verts = data.data() + 24;
+    const uint8_t* idx = verts + (size_t)nVerts * 32;
+    const uint8_t* tex = idx + (size_t)nIdx * 4;
+    glGenBuffers(1, &m.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glBufferData(GL_ARRAY_BUFFER, (size_t)nVerts * 32, verts, GL_STATIC_DRAW);
+    glGenBuffers(1, &m.ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (size_t)nIdx * 4, idx, GL_STATIC_DRAW);
+    glGenTextures(1, &m.tex);
+    glBindTexture(GL_TEXTURE_2D, m.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, (GLsizei)texW, (GLsizei)texH, 0,
+                 GL_RGB, GL_UNSIGNED_SHORT_5_6_5, tex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    m.indexCount = (int)nIdx;
+    m.loaded = true;
+    LOGI("modelo %s: %u tris", path, nIdx / 3);
+    return m;
+  }
+
+  void drawModel(const ModelMesh& m, const Mat4& model,
+                 Color tint = {1, 1, 1}) {
+    if (!m.loaded) return;
+    glUseProgram(modelProgram_);
+    glUniformMatrix4fv(glGetUniformLocation(modelProgram_, "uModel"), 1,
+                       GL_FALSE, model.m);
+    glUniformMatrix4fv(glGetUniformLocation(modelProgram_, "uViewProj"), 1,
+                       GL_FALSE, viewProj_.m);
+    glUniform3f(glGetUniformLocation(modelProgram_, "uTint"),
+                tint.r, tint.g, tint.b);
+    glUniform1f(glGetUniformLocation(modelProgram_, "uGamma"), gamma_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m.tex);
+    glUniform1i(glGetUniformLocation(modelProgram_, "uTex"), 0);
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 32, (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 32, (void*)12);
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 32, (void*)24);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
+    glDrawElements(GL_TRIANGLES, m.indexCount, GL_UNSIGNED_INT, nullptr);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+  }
+
  private:
-  GLuint program_ = 0, textProgram_ = 0, textVbo_ = 0;
+  GLuint program_ = 0, textProgram_ = 0, modelProgram_ = 0, textVbo_ = 0;
   Mesh box_, cyl_, sphere_, ring_, button_, disc_;
   Mat4 viewProj_ = matIdentity();
   float gamma_ = 1.0f;

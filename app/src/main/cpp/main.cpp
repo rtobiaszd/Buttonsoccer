@@ -837,6 +837,9 @@ inline Color shopItemColor(int category, int variant) {
 struct App {
   Game game;
   Renderer renderer;
+  // Modelos 3D CC0 (assets/models/*.mesh, ver CREDITS.md); sem asset,
+  // cada arena cai para o visual procedural original.
+  ModelMesh modelStadium, modelCity, modelPlanet, modelTrophy;
   float yOffset = 0;  // deslocamento render (espaco LOCAL sem chao)
   int hoverButton = -1;
   float zoom = 1.0f, zoomTarget = 1.0f;  // zoom suave da vista da mesa
@@ -1195,10 +1198,16 @@ struct App {
                                : Color{0.92f, 0.94f, 1.0f};
         r.sphere(W(x, y, -3.68f), s, c);
       }
-      // Planeta com anel no canto e lua menor
-      r.sphere(W(-2.35f, 2.35f, -3.55f), 0.72f, {0.30f, 0.45f, 0.85f});
-      r.sphere(W(-2.48f, 2.48f, -3.48f), 0.30f, {0.20f, 0.70f, 0.55f});
-      r.ring(W(-2.35f, 2.32f, -3.50f), 1.15f, {0.75f, 0.80f, 0.95f});
+      // Planeta com anel (modelo CC0) no canto e lua menor
+      if (modelPlanet.loaded) {
+        r.drawModel(modelPlanet,
+                    matCompose(W(-2.35f, 1.85f, -3.55f), 0.4f,
+                               {1.15f, 1.15f, 1.15f}));
+      } else {
+        r.sphere(W(-2.35f, 2.35f, -3.55f), 0.72f, {0.30f, 0.45f, 0.85f});
+        r.sphere(W(-2.48f, 2.48f, -3.48f), 0.30f, {0.20f, 0.70f, 0.55f});
+        r.ring(W(-2.35f, 2.32f, -3.50f), 1.15f, {0.75f, 0.80f, 0.95f});
+      }
       r.sphere(W(2.55f, 2.65f, -3.60f), 0.30f, {0.82f, 0.84f, 0.88f});
       // Moldura neon e pilares de luz
       r.beam(W(-2.6f, 0.02f, -3.2f), W(-2.6f, 2.6f, -3.2f), 0.035f, {0.15f, 0.90f, 0.98f});
@@ -1219,6 +1228,12 @@ struct App {
         r.box(W(-2.5f + i, 0.004f, -0.4f - (i % 3) * 0.7f),
               {0.55f, 0.005f, 0.07f}, i % 2 ? Color{0.85f, 0.80f, 0.35f}
                                             : Color{0.16f, 0.16f, 0.18f});
+      if (modelCity.loaded) {
+        // Quarteirao urbano CC0 ao fundo (predios, arvores, ruas)
+        r.drawModel(modelCity,
+                    matCompose(W(0, -0.02f, -6.55f), 0.0f,
+                               {3.4f, 3.4f, 3.4f}));
+      } else {
       // Muro de tijolos (fileiras desencontradas)
       for (int row = 0; row < 9; row++) {
         float y = 0.18f + row * 0.24f;
@@ -1251,6 +1266,7 @@ struct App {
               r.box(W(bx - 0.38f + wx * 0.38f, 2.55f + wy * 0.34f, -3.68f),
                     {0.16f, 0.20f, 0.03f}, {0.98f, 0.85f, 0.45f});
       }
+      }  // fim do fundo urbano procedural
       // Poste de luz da quadra
       r.cyl(W(2.75f, 1.35f, -2.9f), {0.07f, 2.7f, 0.07f}, {0.25f, 0.27f, 0.30f});
       r.beam(W(2.75f, 2.68f, -2.9f), W(2.25f, 2.78f, -2.9f), 0.045f,
@@ -1263,6 +1279,13 @@ struct App {
       for (int i = 0; i < 5; i++)  // nuvens
         r.sphere(W(-2.7f + i * 1.25f, 2.45f + (i % 2) * 0.22f, -3.70f),
                  0.34f, {0.95f, 0.97f, 1.0f});
+      if (modelStadium.loaded) {
+        // Estadio CC0 ao redor da mesa: gramado no piso, arquibancadas
+        // e refletores do modelo. Base abaixo do piso p/ gramado em y=0.
+        r.drawModel(modelStadium,
+                    matCompose(W(0, -0.26f, kTableZ), 0.0f,
+                               {4.4f, 4.4f, 4.4f}));
+      } else {
       // Arquibancada em degraus com torcida (pontos coloridos)
       const Color kTier[4] = {{0.05f,0.55f,0.25f},{0.98f,0.82f,0.12f},
                               {0.08f,0.32f,0.80f},{0.05f,0.65f,0.32f}};
@@ -1295,7 +1318,13 @@ struct App {
             r.sphere(W(sx - 0.18f + lx * 0.18f, 2.74f + ly * 0.16f, -3.09f),
                      0.085f, {1.0f, 0.97f, 0.85f});
       }
+      }  // fim do estadio procedural
     }
+    // Trofeu CC0 ao lado da mesa em todas as arenas
+    if (modelTrophy.loaded)
+      r.drawModel(modelTrophy,
+                  matCompose(W(2.15f, 0.0f, -2.75f), -0.35f,
+                             {0.5f, 0.5f, 0.5f}));
   }
 
   void drawScene(const HandInput hands[2]) {
@@ -1668,8 +1697,9 @@ struct App {
           "B/Y: VOLTA AO MENU",
           "2 JOGADORES: MESMA REDE WI-FI,",
           "UM CRIA A SALA E O OUTRO ENTRA",
+          "MODELOS 3D CC0: MINT.GG (CREDITS.MD)",
       };
-      for (int i = 0; i < 10; i++)
+      for (int i = 0; i < 11; i++)
         fitText(r, lines[i], W(0, 1.70f - i * 0.115f, kMenuZ), 1.80f, 0.058f,
                 {0.88f, 0.92f, 0.97f});
       r.text("GATILHO OU B/Y: VOLTAR", W(0, 0.48f, kMenuZ), 0.055f,
@@ -2045,6 +2075,11 @@ struct XrApp {
     }
     if (!initEgl()) { LOGE("EGL falhou"); return false; }
     if (!app.renderer.init()) { LOGE("Renderer falhou"); return false; }
+    AAssetManager* assets = androidApp->activity->assetManager;
+    app.modelStadium = app.renderer.loadModel(assets, "models/stadium.mesh");
+    app.modelCity = app.renderer.loadModel(assets, "models/city.mesh");
+    app.modelPlanet = app.renderer.loadModel(assets, "models/planet.mesh");
+    app.modelTrophy = app.renderer.loadModel(assets, "models/trophy.mesh");
 
     XrGraphicsBindingOpenGLESAndroidKHR binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR,
                                                 nullptr, display, config, context};

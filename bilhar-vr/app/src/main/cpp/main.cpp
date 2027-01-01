@@ -561,6 +561,9 @@ constexpr float kMenuW = 1.55f, kMenuH = 0.145f;
 struct App {
   Game game;
   Renderer renderer;
+  // Modelos 3D CC0 (assets/models/*.mesh, ver CREDITS.md); sem asset,
+  // a mesa cai para o visual procedural original.
+  ModelMesh modelTable, modelTrophy;
   float yOffset = 0;
   int hoverButton = -1;
   // Loja: aba atual, item com compra armada (1o clique) e hover por raio.
@@ -897,6 +900,11 @@ struct App {
         r.disc(W(0, 2.31f, kTableZ + lz), 0.44f, 0.05f, {0.98f, 0.82f, 0.45f});
         r.sphere(W(0, 2.27f, kTableZ + lz), 0.11f, {1.0f, 0.92f, 0.68f});
       }
+      // Trofeu CC0 no canto da sala
+      if (modelTrophy.loaded)
+        r.drawModel(modelTrophy,
+                    matCompose(W(2.35f, 0.0f, -3.15f), -0.35f,
+                               {0.55f, 0.55f, 0.55f}));
     }
     r.beginFrame(matMul(baseViewProj, tableMatrix()));  // mesa gira/zoom
     drawTable(r, W);
@@ -951,6 +959,18 @@ struct App {
             {tableW + grow, 0.004f, tableL + grow},
             {0.16f * tone, 0.10f * tone, 0.06f * tone});
     }
+    // Mesa de sinuca CC0 (madeira, pernas torneadas, cacapas com rede),
+    // escalada para a area de jogo: eixo longo do modelo vira o Z da mesa
+    // e o feltro do modelo fica sob o feltro equipado da loja (desenhado
+    // a seguir, na cor do item). Sem o asset, corpo procedural completo.
+    const bool useModel = modelTable.loaded;
+    if (useModel) {
+      r.drawModel(modelTable,
+                  matCompose(W(0, 0.0f, kTableZ), 1.5707963f,
+                             {tableL / 1.883f, kTableY / 0.619f,
+                              tableW / 1.109f}));
+    }
+    if (!useModel) {
     // Corpo com avental, filete dourado e blocos de canto.
     r.box(W(0, kTableY - 0.09f, kTableZ), {tableW, 0.14f, tableL}, woodDark);
     r.box(W(0, kTableY - 0.045f, kTableZ), {tableW + 0.03f, 0.025f, tableL + 0.03f},
@@ -978,6 +998,7 @@ struct App {
       r.box(W(sx, 0.16f, kTableZ), {0.07f, 0.09f, tableL * 0.84f}, woodDark);
     for (float sz : {-tableL * 0.42f, tableL * 0.42f})
       r.box(W(0, 0.16f, kTableZ + sz), {tableW * 0.84f, 0.09f, 0.07f}, woodDark);
+    }  // fim do corpo procedural da mesa
     // Feltro com faixas
     for (int i = 0; i < 8; i++) {
       float z0 = -bv::kHalfL + i * (bv::kHalfL * 2 / 8.0f);
@@ -1013,14 +1034,16 @@ struct App {
     // Tabelas (almofadas) e moldura de madeira
     float cushionY = kTableY + 0.022f;
     for (float sx : {-1.0f, 1.0f}) {
-      r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY, kTableZ),
-            {railW, 0.055f, tableL}, wood);
+      if (!useModel)
+        r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY, kTableZ),
+              {railW, 0.055f, tableL}, wood);
       r.box(W(sx * (bv::kHalfW + 0.018f), cushionY, kTableZ),
             {0.036f, 0.045f, bv::kHalfL * 2}, feltDark);
     }
     for (float sz : {-1.0f, 1.0f}) {
-      r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
-            {tableW, 0.055f, railW}, wood);
+      if (!useModel)
+        r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
+              {tableW, 0.055f, railW}, wood);
       r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + 0.018f)),
             {bv::kHalfW * 2, 0.045f, 0.036f}, feltDark);
     }
@@ -1044,6 +1067,7 @@ struct App {
               {tableW, 0.008f, 0.016f}, bevel);
       }
     }
+    if (!useModel) {
     // Veios/faixas nas molduras laterais, no tom da moldura equipada.
     for (int i = 0; i < 12; i++) {
       float z = -tableL * 0.5f + (i + 0.5f) * tableL / 12.0f;
@@ -1061,6 +1085,7 @@ struct App {
               {tableW / 8.0f - 0.006f, 0.004f, railW - 0.01f},
               {wood.r * tone, wood.g * tone, wood.b * tone});
     }
+    }  // fim dos veios procedurais
     // Bloco de giz equipado sobre a moldura (cor muda com o item).
     if (const bv::ShopItem* chalk = game.prog.equippedItem(bv::kCatChalk)) {
       r.box(W(bv::kHalfW + railW * 0.5f, cushionY + 0.045f, kTableZ - 0.55f),
@@ -1329,8 +1354,9 @@ struct App {
         "B/Y: VOLTA AO MENU",
         "2 JOGADORES: MESMA REDE WI-FI",
         "SOM SINTETIZADO: TACADA, BOLAS, CACAPA",
+        "MODELOS 3D CC0: MINT.GG (CREDITS.MD)",
     };
-    for (int i = 0; i < 12; i++)
+    for (int i = 0; i < 13; i++)
       fitText(r, lines[i], W(0, 1.68f - i * 0.115f, kMenuZ), 1.80f, 0.055f,
               {0.88f, 0.92f, 0.97f});
     r.text("GATILHO OU B/Y: VOLTAR", W(0, 0.34f, kMenuZ), 0.052f,
@@ -1626,6 +1652,9 @@ struct XrApp {
     }
     if (!initEgl()) { LOGE("EGL falhou"); return false; }
     if (!app.renderer.init()) { LOGE("Renderer falhou"); return false; }
+    AAssetManager* assets = androidApp->activity->assetManager;
+    app.modelTable = app.renderer.loadModel(assets, "models/snooker-table.mesh");
+    app.modelTrophy = app.renderer.loadModel(assets, "models/trophy.mesh");
 
     XrGraphicsBindingOpenGLESAndroidKHR binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR,
                                                 nullptr, display, config, context};

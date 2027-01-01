@@ -12,6 +12,14 @@ BT="$SDK/build-tools/34.0.0"
 export JAVA_HOME="${JAVA_HOME:-$HOME/workspace/jdk17}"
 export PATH="$JAVA_HOME/bin:$PATH"
 cd "$ROOT"
+# Modelos 3D CC0 versionados em base64 (models-src/*.mesh.b64);
+# decodifica para os assets se faltar (ver CREDITS.md).
+mkdir -p app/src/main/assets/models
+for b64 in models-src/*.mesh.b64; do
+  [ -e "$b64" ] || continue
+  mesh="app/src/main/assets/models/$(basename "${b64%.b64}")"
+  [ -f "$mesh" ] || base64 -d "$b64" > "$mesh"
+done
 mkdir -p build/lib/arm64-v8a build/obj signing
 
 # Loader OpenXR (binario oficial do Khronos, nao versionado): baixa se faltar.
@@ -48,6 +56,7 @@ cp third_party/openxr/lib/arm64-v8a/libopenxr_loader.so build/lib/arm64-v8a/
 "$BT/aapt2" link -o build/base.apk \
   -I "$SDK/platforms/android-34/android.jar" \
   --manifest app/src/main/AndroidManifest.xml \
+  -A app/src/main/assets \
   --min-sdk-version 29 --target-sdk-version 34
 
 # 3. Bibliotecas nativas (sem compressao, alinhadas para mmap)

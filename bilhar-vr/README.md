@@ -198,3 +198,12 @@ profissional detalhada. Ainda não
 testado num headset de verdade: altura da mesa, sensação da tacada,
 volume/timbre do som, zoom, passthrough e descoberta na rede aguardam
 o teste nos dois Quest.
+
+## Modelos 3D CC0 (v0.6.0)
+
+A mesa usa o modelo gratuito CC0 "Snooker Table" da Mint (madeira, pernas
+torneadas e caçapas com rede), escalado para a área de jogo com o feltro
+equipado da loja por cima, e há um troféu CC0 no canto da sala. Sem o
+asset, a mesa procedural original é usada (fallback). Fonte, licença e
+arquivos em `CREDITS.md`; conversão com `tools/convert-models.py`.
+APK v0.6.0/versionCode 7.
