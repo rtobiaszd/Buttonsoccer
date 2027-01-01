@@ -46,6 +46,23 @@ força máxima com ~42 cm de puxada no plano da mesa. Puxada muito curta
 peteleco, com intensidade proporcional à força; gol vibra nos dois
 controles.
 
+### A partida (v0.2.0)
+
+- **11x11 de verdade**: 10 botões numerados + **goleiro-bloco** retangular
+  por time, em formação 4-4-2, numa tábua maior nas proporções oficiais
+  (campo de 1,76 × 2,64 m em VR, mesa a 78 cm, alambrado e áreas marcadas).
+- A **bola é o disco achatado** clássico do futebol de botão (amarelo, com
+  bisel e faixa branca), deslizando e girando no plano da mesa — não é uma
+  esfera.
+- **Tempo de jogo**: 2 tempos de 3 minutos com intervalo e fim de jogo com
+  resultado, cronômetro no painel; no modo de dois, o tempo é do anfitrião
+  e sincroniza para o outro headset. Saída do 2º tempo é do vermelho.
+- **Zoom**: analógico de qualquer controle aproxima/afasta a vista da mesa
+  (suave e com limites); clicar no analógico volta ao zoom normal. Funciona
+  nos três modos e para os dois jogadores.
+- **Animações**: confetes e rede balançando no gol, placar pulsando, anéis e
+  partículas nos impactos botão-bola e botão-botão.
+
 ## Instalar no Quest (modo desenvolvedor / sideload)
 
 Você precisa de uma conta de desenvolvedor Meta (gratuita) e de um computador.

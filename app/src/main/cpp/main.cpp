@@ -37,7 +37,7 @@ double nowSec() {
 }
 
 enum Mode { kMenu, kVsAi, kHostWait, kHostPlay, kGuestSearch, kGuestPlay };
-enum Phase { kAim = 0, kMoving = 1, kGoalPause = 2, kAiWait = 3 };
+enum Phase { kAim = 0, kMoving = 1, kGoalPause = 2, kAiWait = 3, kHalfBreak = 4, kFullTime = 5 };
 
 struct Ray { Vec3 origin; Vec3 dir; bool valid = false; };
 
@@ -59,8 +59,17 @@ struct Game {
   int stateSeq = 0;
   bool guestConnected = false;
   std::string localIp;
+  // Relogio da partida (2 x 3 min) e animacoes
+  fb::Clock clock;
+  float goalAnim = 0;       // 1 -> 0 apos o gol
+  int goalSide = 0;         // time que sofreu (rede que balanca)
+  float scorePulse = 0;
+  struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size; Color color; };
+  struct RingFx { float x, z, age, strength; };
+  std::vector<Particle> particles;
+  std::vector<RingFx> rings;
   // Posicoes suavizadas para render (guest interpola pacotes)
-  float renderX[13], renderZ[13];
+  float renderX[32], renderZ[32];
   std::mt19937 rng{std::random_device{}()};
   // Feedback haptico: pulsos pendentes para o XrApp aplicar nos controles.
   // hand: 0 esquerda, 1 direita, -1 as duas.
@@ -80,7 +89,7 @@ struct Game {
     return false;
   }
   void syncRender() {
-    for (size_t i = 0; i < match.bodies.size() && i < 13; i++) {
+    for (size_t i = 0; i < match.bodies.size() && i < 32; i++) {
       renderX[i] = match.bodies[i].x;
       renderZ[i] = match.bodies[i].z;
     }
@@ -88,6 +97,8 @@ struct Game {
   void resetMatch(const char* msg) {
     match.scorePlayer = 0;
     match.scoreAi = 0;
+    clock.reset();
+    particles.clear(); rings.clear(); goalAnim = 0; scorePulse = 0;
     fb::resetPositions(match);
     phase = kAim;
     turn = fb::kPlayer;
@@ -104,13 +115,77 @@ struct Game {
     return message;
   }
 
+  void spawnGoalFx(int scorer) {
+    goalAnim = 1.0f; scorePulse = 1.0f;
+    goalSide = scorer == fb::kPlayer ? fb::kAi : fb::kPlayer;
+    float gz = goalSide == fb::kPlayer ? fb::Field::kHalfLength : -fb::Field::kHalfLength;
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f), up(0.4f, 1.4f);
+    const Color cols[4] = {{0.98f,0.85f,0.15f},{0.2f,0.85f,0.9f},{0.95f,0.4f,0.75f},{0.45f,0.95f,0.4f}};
+    for (int i = 0; i < 90; i++) {
+      Particle pt;
+      pt.x = u(rng) * fb::Field::kGoalHalfWidth; pt.z = gz; pt.y = 0.10f;
+      pt.vx = u(rng) * 0.9f; pt.vz = -gz / fb::Field::kHalfLength * (0.4f + std::fabs(u(rng)));
+      pt.vy = up(rng) * 1.5f;
+      pt.maxLife = pt.life = 1.1f + std::fabs(u(rng)) * 0.9f;
+      pt.size = 0.016f + std::fabs(u(rng)) * 0.014f;
+      pt.color = cols[i % 4];
+      particles.push_back(pt);
+    }
+  }
+  void spawnImpactFx() {
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    for (auto& im : match.impacts) {
+      rings.push_back({im.x, im.z, 0.0f, im.strength});
+      int n = 3 + (int)(im.strength * 7);
+      for (int i = 0; i < n; i++) {
+        Particle pt;
+        pt.x = im.x; pt.z = im.z; pt.y = 0.03f;
+        float a = u(rng) * 3.14159f, sp = (0.25f + std::fabs(u(rng)) * 0.7f) * (0.4f + im.strength);
+        pt.vx = std::cos(a) * sp; pt.vz = std::sin(a) * sp;
+        pt.vy = 0.5f + std::fabs(u(rng)) * (0.6f + im.strength);
+        pt.maxLife = pt.life = 0.35f + std::fabs(u(rng)) * 0.3f;
+        pt.size = 0.008f + im.strength * 0.008f;
+        pt.color = im.ball ? Color{0.98f,0.85f,0.2f} : Color{0.9f,0.93f,0.97f};
+        particles.push_back(pt);
+      }
+    }
+    if (particles.size() > 420) particles.erase(particles.begin(), particles.begin() + (particles.size() - 420));
+  }
+  void updateFx(float dt) {
+    if (goalAnim > 0) goalAnim = std::max(0.0f, goalAnim - dt / 1.7f);
+    if (scorePulse > 0) scorePulse = std::max(0.0f, scorePulse - dt / 0.9f);
+    for (auto& pt : particles) {
+      pt.life -= dt; pt.vy -= 2.6f * dt;
+      pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.z += pt.vz * dt;
+      if (pt.y < 0.012f) { pt.y = 0.012f; pt.vy = std::fabs(pt.vy) * 0.35f; }
+    }
+    particles.erase(std::remove_if(particles.begin(), particles.end(),
+                                   [](const Particle& pt) { return pt.life <= 0; }),
+                    particles.end());
+    for (auto& r : rings) r.age += dt;
+    rings.erase(std::remove_if(rings.begin(), rings.end(),
+                               [](const RingFx& r) { return r.age > 0.45f; }),
+                rings.end());
+  }
+  std::string clockText() const {
+    if (clock.finished) return "FIM DE JOGO";
+    if (clock.inBreak) return "INTERVALO";
+    int sec = (int)std::ceil(clock.remaining);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%dT %02d:%02d", clock.half, sec / 60, sec % 60);
+    return buf;
+  }
+
   // ---- rede ----
   std::string statePacket() {
-    char buf[2048];
+    char buf[4096];
     int n = snprintf(buf, sizeof(buf), "FBVR1 STATE %d %d %d %d %d",
                      ++stateSeq, turn, (int)phase, match.scorePlayer, match.scoreAi);
     for (auto& b : match.bodies)
       n += snprintf(buf + n, sizeof(buf) - n, " %.4f %.4f %.4f %.4f", b.x, b.z, b.vx, b.vz);
+    n += snprintf(buf + n, sizeof(buf) - n, " C %d %d %d %d", clock.half,
+                  (int)std::lround(clock.remaining * 10), clock.inBreak ? 1 : 0,
+                  clock.finished ? 1 : 0);
     return std::string(buf, n);
   }
   void sendState() {
@@ -130,8 +205,8 @@ struct Game {
     int newPhase = nextInt();
     int sp = nextInt(), sa = nextInt();
     if (sp != match.scorePlayer || sa != match.scoreAi) {
-      if (sa > match.scoreAi) { message = "GOOOL! VOCE MARCOU!"; pulse(-1, 1.0f, 0.35f); }
-      else if (sp > match.scorePlayer) { message = "GOL DO ANFITRIAO"; pulse(-1, 0.55f, 0.18f); }
+      if (sa > match.scoreAi) { message = "GOOOL! VOCE MARCOU!"; pulse(-1, 1.0f, 0.35f); spawnGoalFx(fb::kAi); }
+      else if (sp > match.scorePlayer) { message = "GOL DO ANFITRIAO"; pulse(-1, 0.55f, 0.18f); spawnGoalFx(fb::kPlayer); }
     }
     turn = newTurn;
     phase = (Phase)newPhase;
@@ -139,6 +214,21 @@ struct Game {
     match.scoreAi = sa;
     for (auto& b : match.bodies) {
       b.x = nextFloat(); b.z = nextFloat(); b.vx = nextFloat(); b.vz = nextFloat();
+    }
+    while (*p == ' ') p++;
+    if (*p == 'C') {
+      p++;
+      clock.half = nextInt();
+      clock.remaining = nextInt() / 10.0f;
+      clock.inBreak = nextInt() != 0;
+      clock.finished = nextInt() != 0;
+    }
+    if (clock.finished) {
+      message = match.scoreAi > match.scorePlayer ? "FIM DE JOGO: VOCE VENCEU!"
+              : match.scoreAi < match.scorePlayer ? "FIM DE JOGO: ANFITRIAO VENCEU"
+                                                  : "FIM DE JOGO: EMPATE";
+    } else if (clock.inBreak) {
+      message = "INTERVALO. JA VOLTA O 2O TEMPO";
     }
     if (!guestConnected) {
       guestConnected = true;
@@ -231,6 +321,7 @@ struct Game {
   }
 
   void update(float dt) {
+    updateFx(dt);
     pollNet();
     double t = nowSec();
     if (mode == kHostWait && t - lastBeacon > 0.5) {
@@ -257,7 +348,7 @@ struct Game {
       }
       // Suaviza posicoes renderizadas em direcao ao estado do host.
       float k = std::min(1.0f, dt * 16.0f);
-      for (size_t i = 0; i < match.bodies.size() && i < 13; i++) {
+      for (size_t i = 0; i < match.bodies.size() && i < 32; i++) {
         float dx = match.bodies[i].x - renderX[i];
         float dz = match.bodies[i].z - renderZ[i];
         if (dx * dx + dz * dz > 0.25f) { renderX[i] = match.bodies[i].x; renderZ[i] = match.bodies[i].z; }
@@ -267,8 +358,44 @@ struct Game {
     }
     if (!authoritative() || mode == kHostWait) return;
 
+    // Relogio da partida (host/IA e o dono do tempo; guest recebe no STATE).
+    if (mode == kVsAi || mode == kHostPlay) {
+      int ev = clock.advance(dt);
+      if (ev == 1) {
+        phase = kHalfBreak; phaseTimer = fb::Clock::kBreakSeconds;
+        fb::stopAll(match); aiming = false;
+        message = "FIM DO 1O TEMPO. INTERVALO";
+        pulse(-1, 0.6f, 0.25f); sendState();
+      } else if (ev == 3) {
+        phase = kFullTime; fb::stopAll(match); aiming = false;
+        message = match.scorePlayer > match.scoreAi ? "FIM DE JOGO: AZUL VENCEU!"
+                : match.scorePlayer < match.scoreAi ? "FIM DE JOGO: VERMELHO VENCEU"
+                                                    : "FIM DE JOGO: EMPATE";
+        pulse(-1, 0.9f, 0.4f); sendState();
+      }
+    }
+    if (phase == kHalfBreak) {
+      phaseTimer -= dt;
+      if (phaseTimer <= 0 && clock.half == 2 && !clock.inBreak) {
+        fb::resetPositions(match); syncRender();
+        turn = fb::kAi;  // saida do vermelho no 2o tempo
+        if (mode == kVsAi) { phase = kAiWait; phaseTimer = 0.9f; message = "2O TEMPO: SAIDA DA IA"; }
+        else { phase = kAim; message = "2O TEMPO: SAIDA DO VERMELHO"; }
+        sendState();
+      }
+      syncRender();
+      if (mode == kHostPlay && t - lastStateSent > 1.0 / 30.0) sendState();
+      return;
+    }
+    if (phase == kFullTime) {
+      syncRender();
+      if (mode == kHostPlay && t - lastStateSent > 1.0 / 30.0) sendState();
+      return;
+    }
+
     if (phase == kMoving) {
       int goal = fb::step(match, dt);
+      spawnImpactFx();
       if (goal >= 0) {
         phase = kGoalPause;
         phaseTimer = 1.7f;
@@ -278,6 +405,7 @@ struct Game {
         else
           message = goal == fb::kPlayer ? "GOOOL! VOCE MARCOU!" : "GOL DO OUTRO JOGADOR";
         pulse(-1, goal == fb::kPlayer ? 1.0f : 0.55f, goal == fb::kPlayer ? 0.35f : 0.18f);
+        spawnGoalFx(goal);
         sendState();
       } else if (fb::allStopped(match)) {
         fb::stopAll(match);
@@ -301,6 +429,7 @@ struct Game {
       }
     } else if (phase == kGoalPause) {
       fb::step(match, dt);
+      spawnImpactFx();
       phaseTimer -= dt;
       if (phaseTimer <= 0) {
         fb::resetPositions(match);
@@ -397,7 +526,9 @@ struct HandInput {
   Ray ray;
   bool triggerDown = false, triggerPressed = false, triggerReleased = false;
   bool gripPressed = false, primaryPressed = false, secondaryPressed = false;
+  bool thumbPressed = false;
   float triggerValue = 0;
+  float thumbX = 0, thumbY = 0;  // analogico (zoom)
 };
 
 struct App {
@@ -405,6 +536,7 @@ struct App {
   Renderer renderer;
   float yOffset = 0;  // deslocamento render (espaco LOCAL sem chao)
   int hoverButton = -1;
+  float zoom = 1.0f, zoomTarget = 1.0f;  // zoom suave da vista da mesa
 
   // fisica -> mundo (com virada de 180 graus para o guest ver o time dele perto)
   Vec3 physToWorld(float x, float z, float y) const {
@@ -418,7 +550,8 @@ struct App {
     if (t < 0) return false;
     float wx = ray.origin.x + ray.dir.x * t;
     float wz = ray.origin.z + ray.dir.z * t;
-    float vx = wx, vz = wz - kTableZ;
+    // Desfaz o zoom (escala em torno do centro da mesa).
+    float vx = wx / zoom, vz = (wz - kTableZ) / zoom;
     if (game.isGuest()) { vx = -vx; vz = -vz; }
     outX = vx; outZ = vz;
     return true;
@@ -427,16 +560,24 @@ struct App {
     if (std::fabs(ray.dir.z) < 1e-6f) return -1;
     float t = (kMenuZ - ray.origin.z) / ray.dir.z;
     if (t < 0) return -1;
-    float x = ray.origin.x + ray.dir.x * t;
-    float y = ray.origin.y + ray.dir.y * t;
+    float x = (ray.origin.x + ray.dir.x * t) / zoom;
+    float y = kTableY + (ray.origin.y + ray.dir.y * t - kTableY) / zoom;
     if (std::fabs(x) > kMenuW * 0.5f) return -1;
     for (int i = 0; i < 3; i++)
       if (std::fabs(y - kButtons[i].y) <= kMenuH * 0.5f) return i;
     return -1;
   }
 
-  void handleInput(const HandInput hands[2]) {
+  void handleInput(const HandInput hands[2], float dt) {
     hoverButton = -1;
+    // Zoom: analogico de qualquer controle (cima aproxima); clique reseta.
+    for (int h = 0; h < 2; h++) {
+      float axis = hands[h].thumbY + hands[h].thumbX * 0.6f;
+      if (std::fabs(axis) > 0.18f)
+        zoomTarget = fb::clampZoom(zoomTarget + axis * dt * 0.85f);
+      if (hands[h].thumbPressed) zoomTarget = 1.0f;
+    }
+    zoom += (zoomTarget - zoom) * std::min(1.0f, dt * 5.0f);
     for (int h = 0; h < 2; h++) {
       const HandInput& in = hands[h];
       if (!in.ray.valid) continue;
@@ -507,58 +648,140 @@ struct App {
     // Sala simples
     r.box(W(0, -0.05f, -1.2f), {7, 0.1f, 7}, {0.13f, 0.14f, 0.17f});
     r.box(W(0, 1.6f, -3.6f), {7, 3.2f, 0.1f}, {0.10f, 0.12f, 0.16f});
-    // Mesa
-    r.box(W(0, kTableY - 0.035f, kTableZ), {2.05f, 0.07f, 3.05f}, {0.36f, 0.22f, 0.12f});
-    r.box(W(0, kTableY + 0.002f, kTableZ), {fb::Field::kHalfWidth * 2 + 0.06f, 0.012f,
-                                             fb::Field::kHalfLength * 2 + 0.30f},
-          {0.05f, 0.42f, 0.18f});
-    for (float sx : {-0.9f, 0.9f})
-      for (float sz : {-1.35f, 1.35f})
-        r.box(W(sx, kTableY / 2 - 0.03f, kTableZ + sz), {0.09f, kTableY - 0.06f, 0.09f},
-              {0.24f, 0.15f, 0.09f});
-    // Linhas do campo (em coords de visao: simetricas, nao precisam virar)
-    float lineY = kTableY + 0.010f;
+    // Mesa maior (tabua oficial ampliada p/ VR): madeira com veio procedural
+    const float tableW = fb::Field::kHalfWidth * 2 + 0.42f;
+    const float tableL = fb::Field::kHalfLength * 2 + 0.62f;
+    r.box(W(0, kTableY - 0.04f, kTableZ), {tableW, 0.08f, tableL}, {0.34f, 0.20f, 0.11f});
+    for (int i = 0; i < 14; i++) {  // veios da madeira nas bordas
+      float x = -tableW * 0.5f + (i + 0.5f) * tableW / 14.0f;
+      float tone = 0.30f + 0.10f * std::fabs(std::sin(i * 2.7f));
+      r.box(W(x, kTableY + 0.001f, kTableZ), {tableW / 14.0f - 0.004f, 0.004f, tableL},
+            {tone + 0.08f, tone * 0.62f, tone * 0.34f});
+    }
+    // Campo com faixas de grama alternadas
+    for (int i = 0; i < 10; i++) {
+      float z0 = -fb::Field::kHalfLength + i * (fb::Field::kHalfLength * 2 / 10.0f);
+      Color grass = i % 2 ? Color{0.05f, 0.40f, 0.17f} : Color{0.07f, 0.47f, 0.20f};
+      r.box(W(0, kTableY + 0.004f, kTableZ + z0 + fb::Field::kHalfLength / 10.0f),
+            {fb::Field::kHalfWidth * 2 + 0.10f, 0.010f, fb::Field::kHalfLength * 2 / 10.0f + 0.002f},
+            grass);
+    }
+    for (float sx : {-tableW * 0.42f, tableW * 0.42f})
+      for (float sz : {-tableL * 0.42f, tableL * 0.42f})
+        r.box(W(sx, kTableY / 2 - 0.04f, kTableZ + sz), {0.10f, kTableY - 0.08f, 0.10f},
+              {0.23f, 0.14f, 0.08f});
+    // Alambrado baixo em volta do campo
+    Color rail{0.16f, 0.34f, 0.30f};
+    for (float sx : {-fb::Field::kHalfWidth - 0.045f, fb::Field::kHalfWidth + 0.045f}) {
+      r.box(W(sx, kTableY + 0.035f, kTableZ), {0.02f, 0.07f, fb::Field::kHalfLength * 2 + 0.1f}, rail);
+      r.box(W(sx, kTableY + 0.075f, kTableZ), {0.03f, 0.015f, fb::Field::kHalfLength * 2 + 0.1f},
+            {0.85f, 0.88f, 0.90f});
+    }
+    // Linhas do campo
+    float lineY = kTableY + 0.011f;
     Color white{0.95f, 0.97f, 0.98f};
     auto line = [&](float x, float z, float w, float d) {
       r.box(W(x, lineY, kTableZ + z), {w, 0.004f, d}, white);
     };
-    line(0, 0, fb::Field::kHalfWidth * 2, 0.02f);
-    line(-fb::Field::kHalfWidth, 0, 0.02f, fb::Field::kHalfLength * 2);
-    line(fb::Field::kHalfWidth, 0, 0.02f, fb::Field::kHalfLength * 2);
-    line(0, -fb::Field::kHalfLength, fb::Field::kHalfWidth * 2, 0.02f);
-    line(0, fb::Field::kHalfLength, fb::Field::kHalfWidth * 2, 0.02f);
-    r.ring(W(0, lineY, kTableZ), 0.62f, white);
+    line(0, 0, fb::Field::kHalfWidth * 2, 0.022f);
+    line(-fb::Field::kHalfWidth, 0, 0.022f, fb::Field::kHalfLength * 2);
+    line(fb::Field::kHalfWidth, 0, 0.022f, fb::Field::kHalfLength * 2);
+    line(0, -fb::Field::kHalfLength, fb::Field::kHalfWidth * 2, 0.022f);
+    line(0, fb::Field::kHalfLength, fb::Field::kHalfWidth * 2, 0.022f);
+    r.ring(W(0, lineY, kTableZ), 0.86f, white);
+    r.disc(W(0, lineY, kTableZ), 0.05f, 0.006f, white);
     for (float side : {-1.0f, 1.0f}) {
-      line(0, side * (fb::Field::kHalfLength - 0.34f), 0.84f, 0.02f);
-      line(-0.42f, side * (fb::Field::kHalfLength - 0.17f), 0.02f, 0.34f);
-      line(0.42f, side * (fb::Field::kHalfLength - 0.17f), 0.02f, 0.34f);
-      // Traves, travessao e rede
+      // Area grande e pequena + marca do penalti
+      line(0, side * (fb::Field::kHalfLength - 0.42f), 1.10f, 0.022f);
+      line(-0.55f, side * (fb::Field::kHalfLength - 0.21f), 0.022f, 0.42f);
+      line(0.55f, side * (fb::Field::kHalfLength - 0.21f), 0.022f, 0.42f);
+      line(0, side * (fb::Field::kHalfLength - 0.18f), 0.62f, 0.022f);
+      line(-0.31f, side * (fb::Field::kHalfLength - 0.09f), 0.022f, 0.18f);
+      line(0.31f, side * (fb::Field::kHalfLength - 0.09f), 0.022f, 0.18f);
+      r.disc(W(0, lineY, kTableZ + side * (fb::Field::kHalfLength - 0.30f)), 0.035f, 0.006f, white);
+      // Traves, travessao e rede (balanca no gol)
       float gz = kTableZ + side * fb::Field::kHalfLength;
-      float backZ = kTableZ + side * (fb::Field::kHalfLength + fb::Field::kGoalDepth);
+      float shake = 0;
+      int sideTeam = side > 0 ? fb::kPlayer : fb::kAi;
+      if (game.goalAnim > 0 && game.goalSide == sideTeam)
+        shake = std::sin(game.goalAnim * 28.0f) * 0.02f * game.goalAnim;
+      float backZ = kTableZ + side * (fb::Field::kHalfLength + fb::Field::kGoalDepth) + shake * side;
+      const float goalH = 0.17f;
       for (float sx : {-fb::Field::kGoalHalfWidth, fb::Field::kGoalHalfWidth}) {
-        r.cyl(W(sx, kTableY + 0.09f, gz), {fb::Field::kPostRadius * 2, 0.18f, fb::Field::kPostRadius * 2}, white);
-        r.beam(W(sx, kTableY + 0.18f, gz), W(sx, kTableY + 0.18f, backZ), 0.012f, {0.75f, 0.82f, 0.88f});
-        r.beam(W(sx, kTableY + 0.01f, gz), W(sx, kTableY + 0.01f, backZ), 0.008f, {0.75f, 0.82f, 0.88f});
-        r.cyl(W(sx, kTableY + 0.09f, backZ), {0.02f, 0.18f, 0.02f}, {0.75f, 0.82f, 0.88f});
+        r.cyl(W(sx, kTableY + goalH / 2, gz),
+              {fb::Field::kPostRadius * 2, goalH, fb::Field::kPostRadius * 2}, white);
+        r.beam(W(sx, kTableY + goalH, gz), W(sx, kTableY + goalH, backZ), 0.012f, {0.78f, 0.84f, 0.90f});
+        r.beam(W(sx, kTableY + 0.012f, gz), W(sx, kTableY + 0.012f, backZ), 0.008f, {0.78f, 0.84f, 0.90f});
+        r.cyl(W(sx, kTableY + goalH / 2, backZ), {0.02f, goalH, 0.02f}, {0.78f, 0.84f, 0.90f});
+        // Grade lateral da rede
+        for (int gi = 1; gi < 4; gi++) {
+          float t = gi / 4.0f;
+          float zz = gz + (backZ - gz) * t;
+          r.beam(W(sx, kTableY + 0.01f, zz), W(sx, kTableY + goalH, zz), 0.004f, {0.62f, 0.68f, 0.75f});
+        }
       }
-      r.box(W(0, kTableY + 0.18f, gz), {fb::Field::kGoalHalfWidth * 2 + 0.04f, 0.03f, 0.03f}, white);
-      r.box(W(0, kTableY + 0.09f, backZ), {fb::Field::kGoalHalfWidth * 2, 0.18f, 0.012f},
-            {0.55f, 0.62f, 0.70f});
+      r.box(W(0, kTableY + goalH, gz), {fb::Field::kGoalHalfWidth * 2 + 0.045f, 0.032f, 0.032f}, white);
+      // Grade do fundo da rede
+      for (int gi = 0; gi <= 8; gi++) {
+        float x = -fb::Field::kGoalHalfWidth + gi * (fb::Field::kGoalHalfWidth * 2 / 8.0f);
+        r.beam(W(x, kTableY + 0.01f, backZ), W(x, kTableY + goalH, backZ), 0.004f, {0.62f, 0.68f, 0.75f});
+      }
+      for (int gi = 1; gi < 4; gi++) {
+        float y = kTableY + gi * goalH / 4.0f;
+        r.beam(W(-fb::Field::kGoalHalfWidth, y, backZ), W(fb::Field::kGoalHalfWidth, y, backZ),
+               0.004f, {0.62f, 0.68f, 0.75f});
+      }
     }
-    // Botoes e bola
+    // Botoes 11x11, goleiro-bloco e bola-disco
     for (size_t i = 0; i < game.match.bodies.size(); i++) {
       const fb::Body& b = game.match.bodies[i];
       Vec3 p = physToWorld(game.renderX[i], game.renderZ[i], kTableY);
+      // Sombra simples sob a peca
+      float shadowD = b.isGk ? fb::kGkHalfW * 2.3f : b.r * 2.25f;
+      r.disc({p.x + 0.012f, p.y + 0.010f, p.z + 0.012f}, shadowD, 0.003f, {0.03f, 0.16f, 0.07f});
       if (b.isBall) {
-        r.sphere({p.x, p.y + b.r + 0.006f, p.z}, b.r * 2, {0.98f, 0.98f, 0.98f});
-        r.sphere({p.x, p.y + b.r + 0.010f, p.z}, b.r * 1.15f, {0.08f, 0.08f, 0.10f});
+        // Disco achatado amarelo com bisel e faixa branca (gira no plano)
+        r.disc({p.x, p.y + 0.016f, p.z}, b.r * 2, 0.014f, {0.98f, 0.80f, 0.10f}, b.angle);
+        float ca = std::cos(b.angle), sa = std::sin(b.angle);
+        r.box({p.x, p.y + 0.024f, p.z}, {b.r * 1.7f, 0.004f, b.r * 0.5f},
+              {0.97f, 0.97f, 0.97f}, -b.angle);
+        r.disc({p.x + ca * b.r * 0.55f, p.y + 0.025f, p.z - sa * b.r * 0.55f},
+               b.r * 0.5f, 0.004f, {0.15f, 0.15f, 0.18f});
         continue;
       }
-      Color main = b.team == fb::kPlayer ? Color{0.15f, 0.38f, 0.95f} : Color{0.90f, 0.18f, 0.16f};
-      Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f} : Color{0.95f, 0.95f, 0.95f};
-      r.cyl({p.x, p.y + 0.020f, p.z}, {b.r * 2, 0.026f, b.r * 2}, main);
-      r.cyl({p.x, p.y + 0.035f, p.z}, {b.r * 1.45f, 0.006f, b.r * 1.45f}, trim);
-      r.cyl({p.x, p.y + 0.039f, p.z}, {b.r * 0.55f, 0.006f, b.r * 0.55f}, main);
+      Color main = b.team == fb::kPlayer ? Color{0.13f, 0.36f, 0.95f} : Color{0.90f, 0.16f, 0.15f};
+      Color dark = b.team == fb::kPlayer ? Color{0.07f, 0.20f, 0.62f} : Color{0.58f, 0.09f, 0.09f};
+      Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f} : Color{0.96f, 0.96f, 0.96f};
+      float flip = game.isGuest() ? 3.14159f : 0.0f;
+      if (b.isGk) {
+        // Goleiro: bloco retangular com faixa e numero
+        r.box({p.x, p.y + 0.030f, p.z}, {fb::kGkHalfW * 2, 0.042f, fb::kGkHalfD * 2}, main, flip);
+        r.box({p.x, p.y + 0.053f, p.z}, {fb::kGkHalfW * 2.02f, 0.008f, fb::kGkHalfD * 1.2f}, trim, flip);
+        r.box({p.x, p.y + 0.030f, p.z}, {fb::kGkHalfW * 0.35f, 0.044f, fb::kGkHalfD * 2.05f}, dark, flip);
+        r.textFlat("1", {p.x, p.y + 0.058f, p.z}, 0.045f, {0.10f, 0.10f, 0.12f}, flip);
+      } else {
+        // Botao tronco-conico de acrilico: base, faixa e numero
+        r.button({p.x, p.y + 0.026f, p.z}, b.r * 2, 0.034f, main, b.angle);
+        r.disc({p.x, p.y + 0.044f, p.z}, b.r * 1.28f, 0.005f, trim);
+        r.disc({p.x, p.y + 0.047f, p.z}, b.r * 1.02f, 0.005f, dark);
+        char num[4];
+        snprintf(num, sizeof(num), "%d", b.number);
+        r.textFlat(num, {p.x, p.y + 0.051f, p.z}, b.number >= 10 ? 0.034f : 0.042f,
+                   {0.97f, 0.97f, 0.97f}, flip);
+      }
+    }
+    // Aneis de impacto e particulas
+    for (auto& ring : game.rings) {
+      float t = ring.age / 0.45f;
+      Vec3 p = physToWorld(ring.x, ring.z, kTableY + 0.014f);
+      float d = 0.08f + t * (0.30f + ring.strength * 0.35f);
+      float fade = 1.0f - t;
+      r.ring(p, d, {0.55f + 0.45f * fade, 0.75f * fade + 0.2f, 0.25f * fade});
+    }
+    for (auto& pt : game.particles) {
+      Vec3 p = physToWorld(pt.x, pt.z, kTableY + pt.y);
+      float s = pt.size * std::min(1.0f, pt.life / 0.25f);
+      r.box(p, {s, s, s}, pt.color, pt.life * 7.0f);
     }
     // Mira: anel no botao + seta de direcao/forca
     if (game.aiming) {
@@ -587,8 +810,16 @@ struct App {
     r.text("FUTEBOL DE BOTAO VR", W(0, 2.13f, -3.27f), 0.11f, {0.18f, 0.83f, 0.75f});
     char score[64];
     snprintf(score, sizeof(score), "AZUL %d X %d VERM", game.match.scorePlayer, game.match.scoreAi);
-    r.text(score, W(0, 1.92f, -3.27f), 0.17f, {0.97f, 0.98f, 1.0f});
-    r.text(game.message, W(0, 1.66f, -3.27f), 0.075f, {0.85f, 0.90f, 0.95f});
+    float pulse = 1.0f + 0.35f * game.scorePulse * std::sin(game.scorePulse * 12.0f);
+    r.text(score, W(-0.42f, 1.92f, -3.27f), 0.17f * pulse, {0.97f, 0.98f, 1.0f});
+    Color clockCol = game.clock.finished ? Color{0.98f, 0.85f, 0.15f}
+                     : game.clock.remaining < 30 && !game.clock.inBreak
+                         ? Color{0.98f, 0.45f, 0.35f}
+                         : Color{0.18f, 0.83f, 0.75f};
+    r.text(game.clockText(), W(0.78f, 1.92f, -3.27f), 0.15f, clockCol);
+    float msgBounce = game.goalAnim > 0 ? std::fabs(std::sin(game.goalAnim * 9.0f)) * 0.05f * game.goalAnim : 0;
+    r.text(game.message, W(0, 1.66f + msgBounce, -3.27f),
+           0.075f * (1.0f + 0.5f * game.goalAnim), {0.85f, 0.90f, 0.95f});
     if (game.mode == kHostWait || game.mode == kGuestSearch) {
       std::string info = game.mode == kHostWait
           ? "NO OUTRO QUEST: ENTRAR NA SALA"
@@ -597,7 +828,7 @@ struct App {
       if (!game.localIp.empty())
         r.text("SEU IP: " + game.localIp, W(0, 1.42f, -3.27f), 0.06f, {0.65f, 0.72f, 0.80f});
     } else if (game.mode != kMenu) {
-      r.text("GRIP/A: REINICIAR   B/Y: MENU", W(0, 1.53f, -3.27f), 0.055f, {0.55f, 0.62f, 0.72f});
+      r.text("ANALOGICO: ZOOM   GRIP/A: REINICIAR   B/Y: MENU", W(0, 1.53f, -3.27f), 0.055f, {0.55f, 0.62f, 0.72f});
     }
     // Menu
     if (game.mode == kMenu) {
@@ -608,7 +839,7 @@ struct App {
         r.text(kButtons[i].label, W(0, kButtons[i].y, kMenuZ + 0.02f), 0.085f,
                {0.97f, 0.98f, 1.0f});
       }
-      r.text("DOIS JOGADORES: MESMA REDE WI-FI", W(0, 0.84f, kMenuZ), 0.06f,
+      r.text("11X11 - 2 TEMPOS DE 3 MIN - ANALOGICO: ZOOM", W(0, 0.84f, kMenuZ), 0.06f,
              {0.65f, 0.72f, 0.80f});
     }
     // Raios dos controles
@@ -691,7 +922,8 @@ struct XrApp {
   XrActionSet actionSet = XR_NULL_HANDLE;
   XrAction aimAction = XR_NULL_HANDLE, triggerAction = XR_NULL_HANDLE,
            squeezeAction = XR_NULL_HANDLE, primaryAction = XR_NULL_HANDLE,
-           secondaryAction = XR_NULL_HANDLE, hapticAction = XR_NULL_HANDLE;
+           secondaryAction = XR_NULL_HANDLE, hapticAction = XR_NULL_HANDLE,
+           thumbAction = XR_NULL_HANDLE, thumbClickAction = XR_NULL_HANDLE;
   XrPath handPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
   XrSpace handSpaces[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
   Swapchain swapchains[2];
@@ -709,6 +941,7 @@ struct XrApp {
   bool prevGrip[2] = {false, false};
   bool prevPrimary[2] = {false, false};
   bool prevSecondary[2] = {false, false};
+  bool prevThumb[2] = {false, false};
 
   bool initEgl() {
     display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -845,6 +1078,8 @@ struct XrApp {
     if (!makeAction("primary", XR_ACTION_TYPE_BOOLEAN_INPUT, primaryAction)) return false;
     if (!makeAction("secondary", XR_ACTION_TYPE_BOOLEAN_INPUT, secondaryAction)) return false;
     if (!makeAction("haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, hapticAction)) return false;
+    if (!makeAction("thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, thumbAction)) return false;
+    if (!makeAction("thumbclick", XR_ACTION_TYPE_BOOLEAN_INPUT, thumbClickAction)) return false;
 
     XrPath profile;
     xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &profile);
@@ -866,6 +1101,10 @@ struct XrApp {
     bind(secondaryAction, "/user/hand/right/input/b/click");
     bind(hapticAction, "/user/hand/left/output/haptic");
     bind(hapticAction, "/user/hand/right/output/haptic");
+    bind(thumbAction, "/user/hand/left/input/thumbstick");
+    bind(thumbAction, "/user/hand/right/input/thumbstick");
+    bind(thumbClickAction, "/user/hand/left/input/thumbstick/click");
+    bind(thumbClickAction, "/user/hand/right/input/thumbstick/click");
     XrInteractionProfileSuggestedBinding sugg{
         XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, nullptr, profile,
         (uint32_t)bindings.size(), bindings.data()};
@@ -1025,6 +1264,19 @@ struct XrApp {
       bool sec = boolState(secondaryAction);
       in.secondaryPressed = sec && !prevSecondary[h];
       prevSecondary[h] = sec;
+      {
+        XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+        info.action = thumbAction;
+        info.subactionPath = handPaths[h];
+        XrActionStateVector2f state{XR_TYPE_ACTION_STATE_VECTOR2F};
+        if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &info, &state)) && state.isActive) {
+          in.thumbX = state.currentState.x;
+          in.thumbY = state.currentState.y;
+        }
+      }
+      bool thumb = boolState(thumbClickAction);
+      in.thumbPressed = thumb && !prevThumb[h];
+      prevThumb[h] = thumb;
     }
   }
 
@@ -1041,7 +1293,7 @@ struct XrApp {
 
     HandInput hands[2];
     readHands(frameState.predictedDisplayTime, hands);
-    app.handleInput(hands);
+    app.handleInput(hands, dt);
     app.game.update(dt);
     for (auto& pulse : app.game.pulses) {
       for (int h = 0; h < 2; h++) {
@@ -1099,7 +1351,14 @@ struct XrApp {
 
           Mat4 proj = projectionFromFov(views[eye].fov, 0.05f, 50.0f);
           Mat4 view = viewFromPose(views[eye].pose);
-          app.renderer.beginFrame(matMul(proj, view));
+          // Zoom: escala a cena em torno do centro da mesa.
+          Vec3 center{0, app.yOffset + kTableY, kTableZ};
+          Mat4 toC = matIdentity(), fromC = matIdentity(), scaleM = matIdentity();
+          toC.m[12] = center.x; toC.m[13] = center.y; toC.m[14] = center.z;
+          fromC.m[12] = -center.x; fromC.m[13] = -center.y; fromC.m[14] = -center.z;
+          scaleM.m[0] = scaleM.m[5] = scaleM.m[10] = app.zoom;
+          Mat4 zoomM = matMul(matMul(toC, scaleM), fromC);
+          app.renderer.beginFrame(matMul(matMul(proj, view), zoomM));
           app.drawScene(hands);
 
           glBindFramebuffer(GL_FRAMEBUFFER, 0);

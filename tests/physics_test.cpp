@@ -19,11 +19,12 @@ static Body* byId(Match& m, int id) {
   for (auto& b : m.bodies) if (b.id == id) return &b;
   return nullptr;
 }
-// IDs: pares (azul, vermelho) por posicao da formacao; atacante azul = 10, IA id impar.
+// IDs: pares (azul, vermelho) por posicao da formacao 4-4-2;
+// goleiro azul = 0, atacantes azuis = 18 e 20, IA id impar.
 int main() {
   {  // 1. Peteleco + atrito + ninguem sai da mesa
     Match m = createMatch();
-    Body* disc = byId(m, 10);
+    Body* disc = byId(m, 20);
     flick(*disc, 0, -1, 0.5f);
     assert(speed(*disc) > 1);
     run(m, 6);
@@ -35,14 +36,14 @@ int main() {
   }
   {  // 2. Botao acerta a bola
     Match m = createMatch();
-    flick(*byId(m, 10), 0, -1, 0.35f);
+    flick(*byId(m, 18), 0.28f, -0.15f, 0.35f);  // mira na bola-disco
     run(m, 0.6f);
     assert(m.ball().z < -0.05f);
   }
   {  // 3. Gol do jogador
     Match m = createMatch();
     for (auto& b : m.bodies) if (!b.isBall) b.x = b.x < 0 ? -0.7f : 0.7f;
-    Body* disc = byId(m, 10);
+    Body* disc = byId(m, 20);
     disc->x = 0; disc->z = 0.30f;
     flick(*disc, 0, -1, 0.85f);
     assert(run(m, 5) == kPlayer);
@@ -50,14 +51,14 @@ int main() {
   }
   {  // 4. Fora da boca rebate, sem gol
     Match m = createMatch();
-    m.ball().x = 0.6f; m.ball().z = -0.5f; m.ball().vz = -2.2f;
+    m.ball().x = 0.78f; m.ball().z = -0.5f; m.ball().vz = -2.2f;
     assert(run(m, 3) == -1);
     assert(m.ball().z > -Field::kHalfLength);
   }
   {  // 5. Colisao sem ganho de energia
     Match m = createMatch();
-    Body* a = byId(m, 6);   // azul (-0.24, 0.38)
-    Body* b = byId(m, 8);   // azul ( 0.24, 0.38)
+    Body* a = byId(m, 10);  // azul meio-campo
+    Body* b = byId(m, 12);  // azul meio-campo
     a->x = -0.2f; a->z = 0; b->x = 0.2f; b->z = 0;
     m.ball().x = 0; m.ball().z = 1.0f;
     flick(*a, 1, 0, 0.6f);
@@ -88,6 +89,50 @@ int main() {
       assert(speed(b) == 0);
     }
   }
-  std::printf("OK: 7 testes de fisica (C++) passaram\n");
+  {  // 8. 11x11: 10 botoes + goleiro-bloco por time, bola-disco leve
+    Match m = createMatch();
+    int blue = 0, red = 0, gks = 0;
+    for (auto& b : m.bodies) {
+      if (b.team == kPlayer) blue++;
+      if (b.team == kAi) red++;
+      if (b.isGk) { gks++; assert(b.halfW > b.halfD); assert(b.number == 1); }
+    }
+    assert(blue == 11 && red == 11 && gks == 2);
+    assert(m.bodies.size() == 23 && m.ball().isBall);
+    assert(m.ball().mass < 0.5f && m.ball().r < kDiscR);
+  }
+  {  // 9. Goleiro-bloco defende: bola-disco rebate no bloco
+    Match m = createMatch();
+    for (auto& b : m.bodies) if (!b.isBall && !b.isGk) b.x = b.x < 0 ? -0.8f : 0.8f;
+    m.ball().x = 0.05f; m.ball().z = 0.80f; m.ball().vz = 2.4f;
+    int goal = run(m, 1.0f);
+    assert(goal == -1);
+    assert(m.ball().vz < 0.5f);  // rebateu ou parou no bloco
+    assert(!m.impacts.empty() || speed(m.ball()) < 2.4f);
+  }
+  {  // 10. Relogio: 2 tempos, intervalo e fim de jogo
+    Clock c;
+    assert(c.half == 1 && !c.finished);
+    assert(c.advance(Clock::kHalfSeconds - 1) == 0);
+    assert(c.advance(2) == 1 && c.inBreak);
+    assert(c.advance(Clock::kBreakSeconds - 1) == 0);
+    assert(c.advance(2) == 2 && c.half == 2 && !c.inBreak);
+    assert(c.advance(Clock::kHalfSeconds + 1) == 3 && c.finished);
+    assert(c.advance(10) == 0);
+  }
+  {  // 11. Zoom limitado e impactos registrados no choque
+    assert(clampZoom(0.1f) == kZoomMin);
+    assert(clampZoom(9.0f) == kZoomMax);
+    assert(clampZoom(1.2f) == 1.2f);
+    Match m = createMatch();
+    flick(*byId(m, 18), 0.28f, -0.15f, 0.8f);
+    bool sawImpact = false;
+    for (float t = 0; t < 2.0f; t += 1.0f / 60.0f) {
+      step(m, 1.0f / 60.0f);
+      if (!m.impacts.empty()) sawImpact = true;
+    }
+    assert(sawImpact);
+  }
+  std::printf("OK: 11 testes de fisica (C++) passaram\n");
   return 0;
 }

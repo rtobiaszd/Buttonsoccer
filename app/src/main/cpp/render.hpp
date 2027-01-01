@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "FutBotaoVR", __VA_ARGS__)
@@ -101,6 +102,8 @@ class Renderer {
     if (!program_ || !textProgram_) return false;
     box_ = makeBox();
     cyl_ = makeCylinder(36);
+    button_ = makeLathe({{0.0f,-0.5f},{0.80f,-0.5f},{1.0f,-0.15f},{0.90f,0.28f},{0.64f,0.5f},{0.0f,0.5f}}, 40);
+    disc_ = makeLathe({{0.0f,-0.5f},{0.72f,-0.5f},{1.0f,-0.12f},{1.0f,0.12f},{0.72f,0.5f},{0.0f,0.5f}}, 36);
     sphere_ = makeSphere(24, 16);
     ring_ = makeRing(48);
     glGenBuffers(1, &textVbo_);
@@ -134,6 +137,14 @@ class Renderer {
 
   void box(Vec3 pos, Vec3 scale, Color c, float rotY = 0) { draw(box_, matCompose(pos, rotY, scale), c); }
   void cyl(Vec3 pos, Vec3 scale, Color c) { draw(cyl_, matCompose(pos, 0, scale), c); }
+  // Botao tronco-conico com bisel (perfil de torno), diametro/altura em metros.
+  void button(Vec3 pos, float diameter, float height, Color c, float rotY = 0) {
+    draw(button_, matCompose(pos, rotY, {diameter * 0.5f, height, diameter * 0.5f}), c);
+  }
+  // Disco achatado com bisel lateral (bola do futebol de botao).
+  void disc(Vec3 pos, float diameter, float height, Color c, float rotY = 0) {
+    draw(disc_, matCompose(pos, rotY, {diameter * 0.5f, height, diameter * 0.5f}), c);
+  }
   void sphere(Vec3 pos, float diameter, Color c) { draw(sphere_, matCompose(pos, 0, {diameter, diameter, diameter}), c); }
   void ring(Vec3 pos, float diameter, Color c) { draw(ring_, matCompose(pos, 0, {diameter, 1, diameter}), c); }
   void beam(Vec3 a, Vec3 b, float thickness, Color c) { draw(box_, matBeam(a, b, thickness), c); }
@@ -173,9 +184,45 @@ class Renderer {
     glDisableVertexAttribArray(0);
   }
 
+  // Texto deitado no plano da mesa (numero do botao), rotY orienta a leitura.
+  void textFlat(const std::string& s, Vec3 center, float charH, Color c, float rotY = 0) {
+    float px = charH / 5.0f;
+    float charW = px * 4.0f;
+    float totalW = charW * (float)s.size() - px;
+    float cs = std::cos(rotY), sn = std::sin(rotY);
+    std::vector<float> verts;
+    auto push = [&](float lx, float lz) {
+      verts.insert(verts.end(), {center.x + lx * cs - lz * sn, center.y,
+                                 center.z + lx * sn + lz * cs});
+    };
+    for (size_t i = 0; i < s.size(); i++) {
+      const uint16_t* glyph = glyphFor(s[i]);
+      if (!glyph) continue;
+      for (int row = 0; row < 5; row++)
+        for (int col = 0; col < 3; col++) {
+          if (!((*glyph >> (14 - (row * 3 + col))) & 1)) continue;
+          float x = -totalW * 0.5f + i * charW + col * px;
+          float z = -charH * 0.5f + row * px;
+          push(x, z); push(x + px, z); push(x + px, z + px);
+          push(x, z); push(x + px, z + px); push(x, z + px);
+        }
+    }
+    if (verts.empty()) return;
+    glUseProgram(textProgram_);
+    glUniformMatrix4fv(glGetUniformLocation(textProgram_, "uViewProj"), 1, GL_FALSE, viewProj_.m);
+    glUniform3f(glGetUniformLocation(textProgram_, "uColor"), c.r, c.g, c.b);
+    glUniform1f(glGetUniformLocation(textProgram_, "uGamma"), gamma_);
+    glBindBuffer(GL_ARRAY_BUFFER, textVbo_);
+    glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(float), verts.data(), GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 3));
+    glDisableVertexAttribArray(0);
+  }
+
  private:
   GLuint program_ = 0, textProgram_ = 0, textVbo_ = 0;
-  Mesh box_, cyl_, sphere_, ring_;
+  Mesh box_, cyl_, sphere_, ring_, button_, disc_;
   Mat4 viewProj_ = matIdentity();
   float gamma_ = 1.0f;
 
@@ -262,6 +309,31 @@ class Renderer {
         else idx.insert(idx.end(), {center, a, (uint16_t)(a+1)});
       }
     }
+    return upload(v, idx);
+  }
+  // Superficie de revolucao a partir de perfil (raio 0..1, y -0.5..0.5).
+  static Mesh makeLathe(const std::vector<std::pair<float,float>>& profile, int seg) {
+    std::vector<float> v; std::vector<uint16_t> idx;
+    for (size_t p = 0; p < profile.size(); p++) {
+      float r = profile[p].first, y = profile[p].second;
+      // Normal pelo segmento vizinho do perfil.
+      size_t q = p + 1 < profile.size() ? p + 1 : p - 1;
+      float dr = profile[q].first - r, dy = profile[q].second - y;
+      if (p + 1 >= profile.size()) { dr = -dr; dy = -dy; }
+      float nl = std::hypot(dy, dr); if (nl == 0) nl = 1;
+      float nr = dy / nl, ny = -dr / nl;
+      if (r == 0) { nr = 0; ny = y > 0 ? 1.0f : -1.0f; }
+      for (int i = 0; i <= seg; i++) {
+        float a = i / (float)seg * 6.2831853f;
+        float c = std::cos(a), s = std::sin(a);
+        pushVert(v, {c * r, y, s * r}, {c * nr, ny, s * nr});
+      }
+    }
+    for (size_t p = 0; p + 1 < profile.size(); p++)
+      for (int i = 0; i < seg; i++) {
+        uint16_t a = (uint16_t)(p * (seg + 1) + i), b = (uint16_t)(a + seg + 1);
+        idx.insert(idx.end(), {a, b, (uint16_t)(a+1), (uint16_t)(a+1), b, (uint16_t)(b+1)});
+      }
     return upload(v, idx);
   }
   static Mesh makeSphere(int seg, int rings) {
