@@ -36,7 +36,7 @@ double nowSec() {
   return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
 }
 
-enum Mode { kMenu, kVsAi, kHostWait, kHostPlay, kGuestSearch, kGuestPlay, kCollection };
+enum Mode { kMenu, kVsAi, kHostWait, kHostPlay, kGuestSearch, kGuestPlay, kCollection, kTeamSelect };
 enum Phase { kAim = 0, kMoving = 1, kGoalPause = 2, kAiWait = 3, kHalfBreak = 4, kFullTime = 5 };
 
 struct Ray { Vec3 origin; Vec3 dir; bool valid = false; };
@@ -75,6 +75,39 @@ struct Game {
   fb::Progression prog;
   std::string savePath;
   int guestMaterial = 0;   // material do outro jogador (multiplayer)
+  // Time generico / editor de time proprio (sem marcas reais)
+  int myKit = 0;           // indice em fb::kKits, ou -1 = time proprio
+  int customPrim = 0, customSec = 5, customPattern = fb::kSash;
+  std::string customName = "MEU TIME";
+  int oppKit = 1, oppPrim = 1, oppSec = 5, oppPattern = fb::kSolid;
+  struct ResolvedKit { Color prim, sec; int pattern; std::string name; };
+  ResolvedKit myResolvedKit() const {
+    if (myKit >= 0) {
+      const fb::TeamKit& k = fb::kitAt(myKit);
+      return {{k.primary.r,k.primary.g,k.primary.b},
+              {k.secondary.r,k.secondary.g,k.secondary.b}, k.pattern, k.name};
+    }
+    fb::KitColor a = fb::kPalette[customPrim], b = fb::kPalette[customSec];
+    return {{a.r,a.g,a.b}, {b.r,b.g,b.b}, customPattern, customName};
+  }
+  ResolvedKit oppResolvedKit() const {
+    if (mode == kVsAi || mode == kMenu || mode == kCollection || mode == kTeamSelect) {
+      int idx = myKit == 1 ? 0 : 1;
+      const fb::TeamKit& k = fb::kitAt(idx);
+      return {{k.primary.r,k.primary.g,k.primary.b},
+              {k.secondary.r,k.secondary.g,k.secondary.b}, k.pattern, k.name};
+    }
+    if (oppKit >= 0) {
+      const fb::TeamKit& k = fb::kitAt(oppKit);
+      return {{k.primary.r,k.primary.g,k.primary.b},
+              {k.secondary.r,k.secondary.g,k.secondary.b}, k.pattern, k.name};
+    }
+    fb::KitColor a = fb::kPalette[oppPrim], b = fb::kPalette[oppSec];
+    return {{a.r,a.g,a.b}, {b.r,b.g,b.b}, oppPattern, "OUTRO TIME"};
+  }
+  ResolvedKit kitForTeam(int team) const {
+    return team == myTeam() ? myResolvedKit() : oppResolvedKit();
+  }
   int coinsThisMatch = 0;
   bool hatTrickAwarded = false;
   void loadProg() {
@@ -86,6 +119,16 @@ struct Game {
       prog.coins = std::max(0, c);
       prog.unlocked = std::max(0, std::min(fb::kMaterialCount - 1, u));
       prog.equipped = std::max(0, std::min(prog.unlocked, e));
+      int kit = 0, cp = 0, cs = 5, pat = fb::kSash;
+      if (fscanf(f, "%d %d %d %d", &kit, &cp, &cs, &pat) == 4) {
+        myKit = std::max(-1, std::min(fb::kKitCount - 1, kit));
+        customPrim = std::max(0, std::min(fb::kPaletteCount - 1, cp));
+        customSec = std::max(0, std::min(fb::kPaletteCount - 1, cs));
+        customPattern = std::max(0, std::min(3, pat));
+        char nameBuf[64] = {0};
+        if (fscanf(f, " %63[^\n]", nameBuf) == 1)
+          customName = fb::sanitizeTeamName(nameBuf);
+      }
     }
     fclose(f);
   }
@@ -93,7 +136,9 @@ struct Game {
     if (savePath.empty()) return;
     FILE* f = fopen(savePath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%d %d %d\n", prog.coins, prog.unlocked, prog.equipped);
+    fprintf(f, "%d %d %d\n%d %d %d %d %s\n", prog.coins, prog.unlocked,
+            prog.equipped, myKit, customPrim, customSec, customPattern,
+            customName.c_str());
     fclose(f);
   }
   void earnCoins(int amount, const char* why) {
@@ -232,6 +277,8 @@ struct Game {
     n += snprintf(buf + n, sizeof(buf) - n, " C %d %d %d %d M %d %d", clock.half,
                   (int)std::lround(clock.remaining * 10), clock.inBreak ? 1 : 0,
                   clock.finished ? 1 : 0, match.material[0], match.material[1]);
+    n += snprintf(buf + n, sizeof(buf) - n, " K %d %d %d %d", myKit, customPrim,
+                  customSec, customPattern);
     return std::string(buf, n);
   }
   void sendState() {
@@ -274,6 +321,14 @@ struct Game {
         match.material[0] = nextInt();
         match.material[1] = nextInt();
         guestMaterial = match.material[0];
+        while (*p == ' ') p++;
+        if (*p == 'K') {
+          p++;
+          oppKit = std::max(-1, std::min(fb::kKitCount - 1, nextInt()));
+          oppPrim = std::max(0, std::min(fb::kPaletteCount - 1, nextInt()));
+          oppSec = std::max(0, std::min(fb::kPaletteCount - 1, nextInt()));
+          oppPattern = std::max(0, std::min(3, nextInt()));
+        }
       }
     }
     if (clock.finished) {
@@ -310,6 +365,8 @@ struct Game {
       message = "ESCOLHA UM MODO";
     } else if (m == kCollection) {
       message = "COLECAO DE BOTOES";
+    } else if (m == kTeamSelect) {
+      message = "ESCOLHA OU CRIE SEU TIME";
     }
   }
 
@@ -324,9 +381,14 @@ struct Game {
         if (cmd == "SEARCH") {
           udp.sendTo(from, "FBVR1 BEACON");
         } else if (cmd == "JOIN") {
-          int gm = 0;
-          if (sscanf(msg.c_str(), "FBVR1 JOIN %d", &gm) == 1)
+          int gm = 0, gk = 1, gp = 1, gs = 5, gpat = fb::kSolid;
+          if (sscanf(msg.c_str(), "FBVR1 JOIN %d %d %d %d %d", &gm, &gk, &gp, &gs, &gpat) >= 1) {
             guestMaterial = std::max(0, std::min(fb::kMaterialCount - 1, gm));
+            oppKit = std::max(-1, std::min(fb::kKitCount - 1, gk));
+            oppPrim = std::max(0, std::min(fb::kPaletteCount - 1, gp));
+            oppSec = std::max(0, std::min(fb::kPaletteCount - 1, gs));
+            oppPattern = std::max(0, std::min(3, gpat));
+          }
           bool wasWaiting = (mode == kHostWait);
           udp.peer = from;
           udp.hasPeer = true;
@@ -364,8 +426,9 @@ struct Game {
         if (cmd == "BEACON") {
           udp.peer = from;
           udp.hasPeer = true;
-          char joinBuf[64];
-          snprintf(joinBuf, sizeof(joinBuf), "FBVR1 JOIN %d", prog.equipped);
+          char joinBuf[96];
+          snprintf(joinBuf, sizeof(joinBuf), "FBVR1 JOIN %d %d %d %d %d",
+                   prog.equipped, myKit, customPrim, customSec, customPattern);
           udp.sendPeer(joinBuf);
           mode = kGuestPlay;
           guestConnected = false;
@@ -587,13 +650,14 @@ namespace {
 struct MenuButton { const char* label; Mode mode; float y; };
 constexpr float kMenuZ = -2.05f;
 constexpr float kMenuW = 1.35f, kMenuH = 0.17f;
-constexpr int kButtonCount = 5;
+constexpr int kButtonCount = 6;
 const MenuButton kButtons[kButtonCount] = {
-    {"JOGAR CONTRA A IA", kVsAi, 1.66f},
-    {"CRIAR SALA (2 JOGADORES)", kHostWait, 1.45f},
-    {"ENTRAR NA SALA", kGuestSearch, 1.24f},
-    {"COLECAO DE BOTOES", kCollection, 1.03f},
-    {"MODO VR / REALIDADE MISTA", kMenu, 0.82f},  // alterna passthrough
+    {"JOGAR CONTRA A IA", kVsAi, 1.72f},
+    {"CRIAR SALA (2 JOGADORES)", kHostWait, 1.53f},
+    {"ENTRAR NA SALA", kGuestSearch, 1.34f},
+    {"COLECAO DE BOTOES", kCollection, 1.15f},
+    {"MEU TIME", kTeamSelect, 0.96f},
+    {"MODO VR / REALIDADE MISTA", kMenu, 0.77f},  // alterna passthrough
 };
 
 struct HandInput {
@@ -714,6 +778,69 @@ struct App {
                 }
               }
             }
+          }
+        }
+        continue;
+      }
+      if (game.mode == kTeamSelect) {
+        if (in.secondaryPressed) { game.startMode(kMenu); return; }
+        float t = std::fabs(in.ray.dir.z) > 1e-6f ? (kMenuZ - in.ray.origin.z) / in.ray.dir.z : -1;
+        if (t > 0 && in.triggerPressed) {
+          float x = (in.ray.origin.x + in.ray.dir.x * t) / zoom;
+          float y = kTableY + (in.ray.origin.y + in.ray.dir.y * t - kTableY) / zoom;
+          auto hit = [&](float cx, float cy, float w, float h) {
+            return std::fabs(x - cx) <= w / 2 && std::fabs(y - cy) <= h / 2;
+          };
+          // Grade de times genericos (4 x 3)
+          for (int i = 0; i < fb::kKitCount; i++) {
+            float cx = -0.72f + (i % 4) * 0.48f;
+            float cy = 1.52f - (i / 4) * 0.20f;
+            if (hit(cx, cy, 0.44f, 0.17f)) {
+              game.myKit = i;
+              game.saveProg();
+              game.message = std::string("TIME: ") + fb::kKits[i].name;
+              game.pulse(h, 0.5f, 0.05f);
+            }
+          }
+          // Editor: cores e padrao (cicla ao tocar)
+          if (hit(-0.62f, 0.82f, 0.55f, 0.15f)) {
+            game.customPrim = (game.customPrim + 1) % fb::kPaletteCount;
+            game.myKit = -1; game.saveProg(); game.pulse(h, 0.4f, 0.04f);
+          }
+          if (hit(0.0f, 0.82f, 0.55f, 0.15f)) {
+            game.customSec = (game.customSec + 1) % fb::kPaletteCount;
+            game.myKit = -1; game.saveProg(); game.pulse(h, 0.4f, 0.04f);
+          }
+          if (hit(0.62f, 0.82f, 0.55f, 0.15f)) {
+            game.customPattern = (game.customPattern + 1) % 4;
+            game.myKit = -1; game.saveProg(); game.pulse(h, 0.4f, 0.04f);
+          }
+          // Teclado de letras A-Z + espaco (2 linhas de 14)
+          const char* keys = "ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
+          for (int i = 0; i < 27; i++) {
+            float cx = -0.845f + (i % 14) * 0.13f;
+            float cy = 0.56f - (i / 14) * 0.15f;
+            if (hit(cx, cy, 0.12f, 0.13f)) {
+              if (game.customName == "MEU TIME") game.customName = "";
+              if (game.customName.size() < 14) game.customName += keys[i];
+              game.customName = fb::sanitizeTeamName(
+                  game.customName.empty() ? " " : game.customName);
+              if (game.customName == "MEU TIME" && keys[i] != ' ')
+                game.customName = std::string(1, keys[i]);
+              game.myKit = -1; game.saveProg(); game.pulse(h, 0.3f, 0.03f);
+            }
+          }
+          if (hit(-0.45f, 0.18f, 0.55f, 0.15f)) {  // apagar letra
+            if (!game.customName.empty()) game.customName.pop_back();
+            if (game.customName.empty()) game.customName = "MEU TIME";
+            game.myKit = -1; game.saveProg(); game.pulse(h, 0.3f, 0.03f);
+          }
+          if (hit(0.45f, 0.18f, 0.75f, 0.15f)) {  // usar meu time
+            game.myKit = -1;
+            game.customName = fb::sanitizeTeamName(game.customName);
+            game.saveProg();
+            game.message = std::string("SEU TIME: ") + game.customName;
+            game.pulse(h, 0.8f, 0.15f);
           }
         }
         continue;
@@ -875,7 +1002,8 @@ struct App {
                b.r * 0.5f, 0.004f, {0.15f, 0.15f, 0.18f});
         continue;
       }
-      Color teamCol = b.team == fb::kPlayer ? Color{0.13f, 0.36f, 0.95f} : Color{0.90f, 0.16f, 0.15f};
+      auto kit = game.kitForTeam(b.team);
+      Color teamCol = kit.prim;
       static const Color kMatCol[8] = {
           {0.13f,0.36f,0.95f},  // plastico: cor do time
           {0.55f,0.36f,0.18f},  // madeira
@@ -893,7 +1021,8 @@ struct App {
                  teamCol.g + (matCol.g - teamCol.g) * mixAmt,
                  teamCol.b + (matCol.b - teamCol.b) * mixAmt};
       Color dark{main.r * 0.55f, main.g * 0.55f, main.b * 0.55f};
-      Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f} : matCol;
+      Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f}
+                          : (matIdx == 0 ? kit.sec : matCol);
       float flip = game.isGuest() ? 3.14159f : 0.0f;
       if (b.isGk) {
         // Goleiro: bloco retangular com faixa e numero
@@ -906,6 +1035,15 @@ struct App {
         r.button({p.x, p.y + 0.026f, p.z}, b.r * 2, 0.034f, main, b.angle);
         r.disc({p.x, p.y + 0.044f, p.z}, b.r * 1.28f, 0.005f, trim);
         r.disc({p.x, p.y + 0.047f, p.z}, b.r * 1.02f, 0.005f, dark);
+        // Padrao do time sobre o botao (faixa/listras/metade, sem marcas)
+        if (kit.pattern == fb::kSash) {
+          r.box({p.x, p.y + 0.050f, p.z}, {b.r * 1.55f, 0.004f, b.r * 0.42f}, kit.sec, flip + 0.6f);
+        } else if (kit.pattern == fb::kStripes) {
+          for (float off : {-0.55f, 0.0f, 0.55f})
+            r.box({p.x + off * b.r, p.y + 0.050f, p.z}, {b.r * 0.34f, 0.004f, b.r * 1.35f}, kit.sec, flip);
+        } else if (kit.pattern == fb::kHalf) {
+          r.box({p.x + b.r * 0.42f, p.y + 0.050f, p.z}, {b.r * 0.85f, 0.004f, b.r * 1.45f}, kit.sec, flip);
+        }
         char num[4];
         snprintf(num, sizeof(num), "%d", b.number);
         r.textFlat(num, {p.x, p.y + 0.051f, p.z}, b.number >= 10 ? 0.034f : 0.042f,
@@ -987,8 +1125,8 @@ struct App {
       char info[96];
       snprintf(info, sizeof(info), "MOEDAS %d - BOTOES DE %s", game.prog.coins,
                fb::kMaterials[game.prog.equipped].name);
-      r.text(info, W(0, 0.64f, kMenuZ), 0.06f, {0.98f, 0.85f, 0.15f});
-      r.text("11X11 - 2 TEMPOS DE 3 MIN - ANALOGICO: ZOOM", W(0, 0.54f, kMenuZ), 0.055f,
+      r.text(info, W(0, 0.59f, kMenuZ), 0.06f, {0.98f, 0.85f, 0.15f});
+      r.text("11X11 - 2 TEMPOS DE 3 MIN - ANALOGICO: ZOOM", W(0, 0.49f, kMenuZ), 0.055f,
              {0.65f, 0.72f, 0.80f});
     }
     if (game.mode == kCollection) {
@@ -1036,6 +1174,51 @@ struct App {
              {0.65f, 0.72f, 0.80f});
       r.text("GANHE MOEDAS: GOL 10 - VITORIA 50 - PARTIDA 30", W(0, 0.20f, kMenuZ), 0.05f,
              {0.98f, 0.85f, 0.15f});
+    }
+    if (game.mode == kTeamSelect) {
+      r.box(W(0, 1.02f, kMenuZ - 0.03f), {2.15f, 1.95f, 0.03f}, {0.04f, 0.08f, 0.13f});
+      r.text("MEU TIME", W(0, 1.90f, kMenuZ), 0.10f, {0.18f, 0.83f, 0.75f});
+      for (int i = 0; i < fb::kKitCount; i++) {
+        float cx = -0.72f + (i % 4) * 0.48f;
+        float cy = 1.52f - (i / 4) * 0.20f;
+        Color bg = i == game.myKit ? Color{0.16f, 0.35f, 0.20f} : Color{0.08f, 0.16f, 0.24f};
+        r.box(W(cx, cy, kMenuZ), {0.44f, 0.17f, 0.02f}, bg);
+        const fb::TeamKit& k = fb::kKits[i];
+        r.button(W(cx - 0.14f, cy, kMenuZ + 0.05f), 0.12f, 0.04f,
+                 {k.primary.r, k.primary.g, k.primary.b});
+        r.disc(W(cx - 0.14f, cy + 0.022f, kMenuZ + 0.05f), 0.075f, 0.006f,
+               {k.secondary.r, k.secondary.g, k.secondary.b});
+        r.text(k.name, W(cx + 0.07f, cy, kMenuZ + 0.02f), 0.042f, {0.97f, 0.98f, 1.0f});
+      }
+      // Editor do time proprio
+      auto kit = game.myResolvedKit();
+      r.button(W(-0.88f, 1.02f, kMenuZ + 0.06f), 0.20f, 0.06f, kit.prim);
+      r.disc(W(-0.88f, 1.055f, kMenuZ + 0.06f), 0.13f, 0.008f, kit.sec);
+      r.text("CRIE O SEU: " + game.customName, W(0.12f, 1.02f, kMenuZ), 0.065f,
+             {0.98f, 0.85f, 0.15f});
+      const char* patNames[4] = {"LISO", "FAIXA", "LISTRAS", "METADE"};
+      struct EdBtn { float x; const char* label; };
+      const EdBtn ed[3] = {{-0.62f, "COR 1 >"}, {0.0f, "COR 2 >"}, {0.62f, patNames[game.customPattern]}};
+      for (auto& b : ed) {
+        r.box(W(b.x, 0.82f, kMenuZ), {0.55f, 0.15f, 0.02f}, {0.08f, 0.16f, 0.24f});
+        r.text(b.label, W(b.x, 0.82f, kMenuZ + 0.02f), 0.06f, {0.97f, 0.98f, 1.0f});
+      }
+      fb::KitColor cp = fb::kPalette[game.customPrim], cs = fb::kPalette[game.customSec];
+      r.disc(W(-0.62f, 0.70f, kMenuZ + 0.03f), 0.07f, 0.01f, {cp.r, cp.g, cp.b});
+      r.disc(W(0.0f, 0.70f, kMenuZ + 0.03f), 0.07f, 0.01f, {cs.r, cs.g, cs.b});
+      const char* keys = "ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
+      for (int i = 0; i < 27; i++) {
+        float cx = -0.845f + (i % 14) * 0.13f;
+        float cy = 0.56f - (i / 14) * 0.15f;
+        r.box(W(cx, cy, kMenuZ), {0.12f, 0.13f, 0.02f}, {0.08f, 0.16f, 0.24f});
+        r.text(std::string(1, keys[i] == ' ' ? '_' : keys[i]),
+               W(cx, cy, kMenuZ + 0.02f), 0.06f, {0.97f, 0.98f, 1.0f});
+      }
+      r.box(W(-0.45f, 0.18f, kMenuZ), {0.55f, 0.15f, 0.02f}, {0.24f, 0.12f, 0.12f});
+      r.text("APAGAR", W(-0.45f, 0.18f, kMenuZ + 0.02f), 0.06f, {0.97f, 0.98f, 1.0f});
+      r.box(W(0.45f, 0.18f, kMenuZ), {0.75f, 0.15f, 0.02f}, {0.10f, 0.40f, 0.22f});
+      r.text("USAR MEU TIME", W(0.45f, 0.18f, kMenuZ + 0.02f), 0.06f, {0.97f, 0.98f, 1.0f});
+      r.text("B/Y: VOLTAR", W(0, 0.02f, kMenuZ), 0.05f, {0.65f, 0.72f, 0.80f});
     }
     // Raios dos controles
     for (int h = 0; h < 2; h++) {

@@ -77,6 +77,13 @@ controles.
   plástico); contra a IA ela usa o mesmo material que você, e no modo dois
   jogadores a diferença efetiva é limitada a 2 níveis, com o material de cada
   um visível nos botões.
+- **Times genéricos e editor (v0.4.0)**: nada de escudos ou marcas de clubes
+  reais. No menu **Meu time**, escolha entre 12 times genéricos inspirados em
+  combinações clássicas de cores (listras, faixa, metade, liso) com nomes
+  fictícios, ou crie o seu: cor principal, cor da faixa, padrão e nome
+  digitado por letras no VR, salvo no aparelho e aplicado aos botões. No modo
+  dois jogadores o time de cada um aparece para o outro. A arquitetura aceita
+  pacotes licenciados no futuro, se um dia houver licença.
 
 ## Instalar no Quest (modo desenvolvedor / sideload)
 

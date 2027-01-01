@@ -158,6 +158,19 @@ int main() {
     assert(effectiveMaterial(7, 0, false) == 7);
     assert(effectiveMaterial(1, 7, true) == 1);
   }
-  std::printf("OK: 13 testes de fisica/progressao (C++) passaram\n");
+  {  // 14. Times genericos: sem marcas, nomes distintos, editor saneia nome
+    assert(kKitCount >= 12);
+    for (int i = 0; i < kKitCount; i++) {
+      assert(std::string(kKits[i].source) == "generico");
+      assert(kKits[i].pattern >= 0 && kKits[i].pattern <= 3);
+      for (int j = i + 1; j < kKitCount; j++)
+        assert(std::string(kKits[i].name) != kKits[j].name);
+    }
+    assert(sanitizeTeamName("meu time!") == "MEU TIME");
+    assert(sanitizeTeamName("  abc 123  ") == "ABC 123");
+    assert(sanitizeTeamName("") == "MEU TIME");
+    assert(sanitizeTeamName("ABCDEFGHIJKLMNOP") == "ABCDEFGHIJKLMN");
+  }
+  std::printf("OK: 14 testes de fisica/progressao/times (C++) passaram\n");
   return 0;
 }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace fb {
@@ -415,4 +416,57 @@ inline float clampZoom(float z) {
   return std::max(kZoomMin, std::min(kZoomMax, z));
 }
 
+}  // namespace fb
+
+// ---- times genericos (sem marcas reais) ----
+// Combinacoes classicas de cores com nomes ficticios. A arquitetura aceita
+// pacotes licenciados no futuro: basta acrescentar kits com source
+// "licenciado" vindos de um pacote autorizado, sem mudar o resto do jogo.
+namespace fb {
+struct KitColor { float r, g, b; };
+enum KitPattern : int { kSolid = 0, kSash = 1, kStripes = 2, kHalf = 3 };
+struct TeamKit {
+  const char* name;
+  KitColor primary;
+  KitColor secondary;
+  int pattern;
+  const char* source;  // "generico" hoje; "licenciado" em pacotes futuros
+};
+static constexpr TeamKit kKits[] = {
+    {"AZUL CELESTE",   {0.13f,0.36f,0.95f}, {0.96f,0.96f,0.96f}, kSash,    "generico"},
+    {"VERMELHO RUBI",  {0.90f,0.16f,0.15f}, {0.96f,0.96f,0.96f}, kSolid,   "generico"},
+    {"VERDE ESMERALDA",{0.05f,0.55f,0.25f}, {0.96f,0.96f,0.96f}, kSolid,   "generico"},
+    {"ALVINEGRO",      {0.08f,0.08f,0.10f}, {0.96f,0.96f,0.96f}, kStripes, "generico"},
+    {"TRICOLOR",       {0.96f,0.96f,0.96f}, {0.85f,0.15f,0.20f}, kSash,    "generico"},
+    {"GRENA DO SUL",   {0.45f,0.10f,0.22f}, {0.96f,0.96f,0.96f}, kHalf,    "generico"},
+    {"AMARELO CANARIO",{0.98f,0.82f,0.10f}, {0.05f,0.45f,0.25f}, kSolid,   "generico"},
+    {"CORAL DO LITORAL",{0.98f,0.45f,0.35f},{0.10f,0.20f,0.45f}, kSash,    "generico"},
+    {"VIOLETA",        {0.45f,0.20f,0.75f}, {0.96f,0.96f,0.96f}, kStripes, "generico"},
+    {"LARANJA",        {0.98f,0.50f,0.10f}, {0.08f,0.08f,0.10f}, kSolid,   "generico"},
+    {"TURQUESA",       {0.10f,0.75f,0.75f}, {0.08f,0.20f,0.45f}, kHalf,    "generico"},
+    {"BORRA DE VINHO", {0.35f,0.08f,0.15f}, {0.95f,0.75f,0.18f}, kStripes, "generico"},
+};
+static constexpr int kKitCount = (int)(sizeof(kKits) / sizeof(kKits[0]));
+inline const TeamKit& kitAt(int idx) {
+  return kKits[std::max(0, std::min(kKitCount - 1, idx))];
+}
+// Paleta do editor de time proprio.
+static constexpr KitColor kPalette[] = {
+    {0.13f,0.36f,0.95f},{0.90f,0.16f,0.15f},{0.05f,0.55f,0.25f},{0.98f,0.82f,0.10f},
+    {0.08f,0.08f,0.10f},{0.96f,0.96f,0.96f},{0.98f,0.50f,0.10f},{0.45f,0.20f,0.75f},
+    {0.10f,0.75f,0.75f},{0.45f,0.10f,0.22f},{0.98f,0.45f,0.65f},{0.55f,0.36f,0.18f},
+};
+static constexpr int kPaletteCount = (int)(sizeof(kPalette) / sizeof(kPalette[0]));
+// Nome do time proprio: maiusculas, letras/numeros/espaco, ate 14 caracteres.
+inline std::string sanitizeTeamName(const std::string& in) {
+  std::string out;
+  for (char ch : in) {
+    if (ch >= 'a' && ch <= 'z') ch = ch - 'a' + 'A';
+    bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ';
+    if (ok && out.size() < 14) out += ch;
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+  return out.empty() ? std::string("MEU TIME") : out;
+}
 }  // namespace fb
