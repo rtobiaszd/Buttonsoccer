@@ -13,11 +13,30 @@ constexpr float kHalfW = 0.71f;    // meia largura da area de jogo (m)
 constexpr float kHalfL = 1.42f;    // meia comprimento
 constexpr float kBallR = 0.0286f;  // raio da bola (57 mm de diametro)
 constexpr float kPocketR = 0.062f; // raio de captura da cacapa
-constexpr float kCushionRest = 0.72f;
-constexpr float kBallRest = 0.96f;
-constexpr float kRollDecel = 0.55f;  // m/s^2 de atrito de rolamento
+constexpr float kCushionRest = 0.72f;  // base (ver cushionRestitution)
+constexpr float kBallRest = 0.96f;     // base (ver ballRestitution)
+// Atrito de rolamento + arrasto: desaceleracao = kRollDecel
+// + kDragLinear*v + kDragQuad*v^2. Bola lenta rola longe e para suave;
+// tacada forte perde energia rapido, como no feltro de verdade.
+constexpr float kRollDecel = 0.34f;   // m/s^2 (rolamento)
+constexpr float kDragLinear = 0.035f; // 1/s
+constexpr float kDragQuad = 0.028f;   // 1/m
 constexpr float kStopSpeed = 0.012f;
 constexpr float kMaxShotSpeed = 4.2f;
+
+// Restituicao depende da velocidade do impacto: toque suave e vivo,
+// pancada forte "morre" um pouco (borracha/fenolico reais).
+inline float cushionRestitution(float impactSpeed) {
+  float t = std::max(0.0f, std::min(1.0f, impactSpeed / 4.0f));
+  return 0.79f - 0.11f * t;  // 0.79 suave -> 0.68 forte
+}
+inline float ballRestitution(float impactSpeed) {
+  float t = std::max(0.0f, std::min(1.0f, impactSpeed / 4.0f));
+  return 0.97f - 0.06f * t;  // 0.97 suave -> 0.91 forte
+}
+inline float rollDecel(float speed) {
+  return kRollDecel + kDragLinear * speed + kDragQuad * speed * speed;
+}
 
 enum Mode { kSinuca = 0, kPool8 = 1, kCarom = 2, kFree = 3 };
 inline const char* modeName(int m) {
@@ -35,8 +54,38 @@ struct Ball {
   float x = 0, z = 0, vx = 0, vz = 0;
   float spin = 0;    // efeito lateral (-1..1), curva a trajetoria
   float roll = 0;    // rotacao visual acumulada
+  // Orientacao visual (quaternion w,x,y,z): a calota do numero, a faixa
+  // da listrada e o ponto da branca giram com a bola de verdade, em vez
+  // de ficarem sempre no topo enquanto a bola desliza.
+  float qw = 1, qx = 0, qy = 0, qz = 0;
   bool active = true;
   float speed() const { return std::hypot(vx, vz); }
+  // Gira a orientacao em torno de um eixo do mundo (pre-multiplica).
+  void rotateWorld(float ax, float ay, float az, float angle) {
+    float s = std::sin(angle * 0.5f), c = std::cos(angle * 0.5f);
+    float dw = c, dx = ax * s, dy = ay * s, dz = az * s;
+    float w = dw * qw - dx * qx - dy * qy - dz * qz;
+    float x = dw * qx + dx * qw + dy * qz - dz * qy;
+    float y = dw * qy - dx * qz + dy * qw + dz * qx;
+    float z = dw * qz + dx * qy - dy * qx + dz * qw;
+    float n = std::sqrt(w * w + x * x + y * y + z * z);
+    if (n > 1e-9f) { qw = w / n; qx = x / n; qy = y / n; qz = z / n; }
+  }
+  // Rolamento sem deslizar: deslocamento (dx,dz) gira a bola de
+  // distancia/raio em torno do eixo horizontal perpendicular ao rumo
+  // (omega = cima x v / R). Vale p/ fisica e p/ guest (delta renderizado).
+  void rollBy(float dx, float dz) {
+    float dist = std::hypot(dx, dz);
+    if (dist < 1e-9f) return;
+    rotateWorld(dz / dist, 0.0f, -dx / dist, dist / kBallR);
+    roll += dist / kBallR;
+  }
+  // Direcao do polo local +Y (centro da calota do numero) no mundo.
+  void capDir(float& ox, float& oy, float& oz) const {
+    ox = 2.0f * (qx * qy - qw * qz);
+    oy = 1.0f - 2.0f * (qx * qx + qz * qz);
+    oz = 2.0f * (qy * qz + qw * qx);
+  }
 };
 
 // Cores classicas por numero (genericas, sem marcas).
@@ -105,6 +154,11 @@ struct Table {
     shotActive = false;
     auto add = [&](int number, float x, float z) {
       Ball b; b.id = (int)balls.size(); b.number = number; b.x = x; b.z = z;
+      // Orientacao inicial variada (deterministica): numero legivel no
+      // triangulo, mas sem todas as bolas alinhadas como carimbo.
+      b.rotateWorld(0, 1, 0, b.id * 0.73f);
+      b.rotateWorld(1, 0, 0, 0.16f * std::sin(b.id * 2.39f));
+      b.rotateWorld(0, 0, 1, 0.16f * std::cos(b.id * 1.71f));
       balls.push_back(b);
     };
     if (mode == kCarom) {
@@ -183,38 +237,60 @@ struct Table {
       if (!b.active) continue;
       float sp = b.speed();
       if (sp > 0) {
-        // Efeito lateral: acelera perpendicular ao movimento, decaindo.
+        // Efeito lateral (english): curva suave proporcional a
+        // velocidade (bola lenta nao gira em circulo) e decaimento
+        // exponencial lento o bastante para o efeito chegar a tabela
+        // e morder no quique (ver hitCushion).
         if (b.spin != 0) {
           float px = -b.vz / sp, pz = b.vx / sp;
-          float curve = b.spin * 0.55f;
+          float curve = b.spin * 0.30f * std::min(sp, 1.6f);
           b.vx += px * curve * h;
           b.vz += pz * curve * h;
-          b.spin *= std::max(0.0f, 1.0f - h * 0.9f);
+          b.spin *= std::exp(-h * (0.45f + 0.18f * sp));
+          if (std::fabs(b.spin) < 0.001f) b.spin = 0;
+          sp = b.speed();
         }
-        float ns = std::max(0.0f, sp - kRollDecel * h);
+        // Rolamento + arrasto (quadratico): ver rollDecel().
+        float ns = std::max(0.0f, sp - rollDecel(sp) * h);
         if (ns < kStopSpeed) ns = 0;
         float scale = sp > 0 ? ns / sp : 0;
         b.vx *= scale; b.vz *= scale;
         b.x += b.vx * h;
         b.z += b.vz * h;
-        b.roll += ns * h / kBallR;
+        b.rollBy(b.vx * h, b.vz * h);
+        // Efeito lateral tambem gira a bola em torno do eixo vertical,
+        // visivel no numero/faixa enquanto o efeito morde.
+        if (b.spin != 0) b.rotateWorld(0, 1, 0, b.spin * 2.2f * h);
       }
       // Cacapas
       if (hasPockets() && nearPocket(b.x, b.z)) {
         b.active = false;
-        b.vx = b.vz = 0;
+        b.vx = b.vz = b.spin = 0;
         if (shotActive) ev.pocketed.push_back(b.number);
         continue;
       }
-      // Tabelas (com boca das cacapas liberada nos cantos/meio)
-      // Retorna a velocidade de chegada na tabela (0 = nao bateu).
-      auto cushion = [&](float& pos, float& vel, float limit) {
-        if (pos < -limit) { pos = -limit; if (vel < 0) { float s = -vel; vel = s * kCushionRest; return s; } }
-        if (pos > limit) { pos = limit; if (vel > 0) { float s = vel; vel = -s * kCushionRest; return s; } }
-        return 0.0f;
+      // Tabelas: quique com restituicao dependente da pancada, perda
+      // tangencial por atrito da borracha e "mordida" do efeito
+      // lateral (spin empurra a bola ao longo da tabela e se consome).
+      float cushionSpeed = 0.0f;
+      auto hitCushion = [&](float nx, float nz) {
+        float vn = b.vx * nx + b.vz * nz;  // normal p/ dentro da mesa
+        if (vn >= 0) return;
+        float tx = -nz, tz = nx;           // tangente ao longo da tabela
+        float vt = b.vx * tx + b.vz * tz;
+        float impact = -vn;
+        float rest = cushionRestitution(impact);
+        float tangLoss = 0.10f + 0.14f * std::min(1.0f, impact / 2.5f);
+        float vt2 = vt * (1.0f - tangLoss) + b.spin * impact * 0.20f;
+        b.vx = tx * vt2 + nx * impact * rest;
+        b.vz = tz * vt2 + nz * impact * rest;
+        b.spin *= 0.55f;
+        cushionSpeed = std::max(cushionSpeed, impact);
       };
-      float cushionSpeed = std::max(cushion(b.x, b.vx, kHalfW - kBallR),
-                                    cushion(b.z, b.vz, kHalfL - kBallR));
+      if (b.x < -(kHalfW - kBallR)) { b.x = -(kHalfW - kBallR); hitCushion(1, 0); }
+      else if (b.x > kHalfW - kBallR) { b.x = kHalfW - kBallR; hitCushion(-1, 0); }
+      if (b.z < -(kHalfL - kBallR)) { b.z = -(kHalfL - kBallR); hitCushion(0, 1); }
+      else if (b.z > kHalfL - kBallR) { b.z = kHalfL - kBallR; hitCushion(0, -1); }
       if (cushionSpeed > 0) {
         if (b.id == 0 && shotActive) ev.cushions++;
         if (shotActive && cushionSpeed > 0.30f)
@@ -239,9 +315,26 @@ struct Table {
         float rvx = c.vx - a.vx, rvz = c.vz - a.vz;
         float vn = rvx * nx + rvz * nz;
         if (vn >= 0) continue;
-        float impulse = -(1.0f + kBallRest) * vn * 0.5f;
+        float impact = -vn;
+        float impulse = (1.0f + ballRestitution(impact)) * impact * 0.5f;
         a.vx -= impulse * nx; a.vz -= impulse * nz;
         c.vx += impulse * nx; c.vz += impulse * nz;
+        // Atrito tangencial (throw): o contato arrasta um pouco a outra
+        // bola de lado, limitado pelo cone de atrito; o efeito lateral
+        // tambem joga a bola alvo e se transfere em parte para ela.
+        float tx = -nz, tz = nx;
+        float vt = rvx * tx + rvz * tz;
+        float jt = -vt * 0.05f + (a.spin - c.spin) * 0.02f * impact;
+        float jtMax = 0.06f * impulse;
+        jt = std::max(-jtMax, std::min(jtMax, jt));
+        a.vx -= jt * tx; a.vz -= jt * tz;
+        c.vx += jt * tx; c.vz += jt * tz;
+        float transfer = 0.16f * std::min(1.0f, impact / 2.0f);
+        float aSpin = a.spin, cSpin = c.spin;
+        c.spin = std::max(-1.0f, std::min(1.0f, cSpin + aSpin * transfer));
+        a.spin = std::max(-1.0f, std::min(1.0f,
+                          aSpin * (1.0f - transfer * 0.7f) +
+                              cSpin * transfer * 0.5f));
         if (shotActive) {
           float strength = -vn;
           ev.maxImpact = std::max(ev.maxImpact, strength);
@@ -268,6 +361,92 @@ struct Table {
     }
   }
 };
+
+// ---------- Mira fisica (previsao reta, sem efeito) ----------
+// O que a linha guia mostra antes da tacada: ate onde a branca vai em
+// linha reta, onde ela estara no primeiro contato (bola fantasma) ou na
+// tabela, para onde sai a bola alvo (normal do contato, massas iguais)
+// e para onde desvia a branca (componente tangencial da mira, a regra
+// dos 90 graus). Funcao pura: nao muda fisica, regras, rede nem loja.
+// O efeito lateral (spin) curva a bola de verdade depois; a previsao e
+// reta, como a guia sempre foi.
+struct AimPreview {
+  bool valid = false;
+  bool hitsBall = false;    // false = para na tabela
+  int targetNumber = -1;    // numero da primeira bola no caminho
+  float distance = 0;       // m ate o contato (ou ate a tabela)
+  float ghostX = 0, ghostZ = 0;  // centro da branca no contato/tabela
+  float targetDirX = 0, targetDirZ = 0;  // normal do contato (unitaria)
+  // Desvio da branca apos o impacto: direcao tangencial unitaria, ou
+  // (0,0) no impacto frontal (a branca para). tangentScale e o modulo
+  // da componente tangencial antes de normalizar (0 frontal, ~1 raspao).
+  float cueDirX = 0, cueDirZ = 0;
+  float tangentScale = 0;
+};
+
+inline AimPreview aimPreview(const Table& table, float dx, float dz) {
+  AimPreview out;
+  if (table.balls.empty() || !table.cue().active) return out;
+  float len = std::hypot(dx, dz);
+  if (len < 1e-6f) return out;
+  dx /= len; dz /= len;
+  const Ball& cue = table.cue();
+  out.valid = true;
+
+  // Tabela: centro da branca limitado a (kHalfW-kBallR, kHalfL-kBallR).
+  const float boundX = kHalfW - kBallR, boundZ = kHalfL - kBallR;
+  float tCushion = 1e9f;
+  if (dx > 1e-9f) tCushion = std::min(tCushion, (boundX - cue.x) / dx);
+  if (dx < -1e-9f) tCushion = std::min(tCushion, (-boundX - cue.x) / dx);
+  if (dz > 1e-9f) tCushion = std::min(tCushion, (boundZ - cue.z) / dz);
+  if (dz < -1e-9f) tCushion = std::min(tCushion, (-boundZ - cue.z) / dz);
+  tCushion = std::max(0.0f, tCushion);
+
+  // Primeira bola ativa: raio da mira contra circulo de raio 2*kBallR
+  // ao redor de cada bola (contato quando os centros distam 2R).
+  // Menor t > 0 vence; bola atras da mira tem t negativo e e ignorada.
+  const float contactR = 2.0f * kBallR;
+  float tBall = 1e9f;
+  const Ball* target = nullptr;
+  for (const Ball& b : table.balls) {
+    if (b.id == 0 || !b.active) continue;
+    float relX = cue.x - b.x, relZ = cue.z - b.z;
+    float proj = relX * dx + relZ * dz;  // -t do ponto mais proximo
+    float c = relX * relX + relZ * relZ - contactR * contactR;
+    float disc = proj * proj - c;
+    if (disc < 0.0f) continue;
+    float t = -proj - std::sqrt(disc);
+    if (t > 1e-7f && t < tBall) { tBall = t; target = &b; }
+  }
+
+  if (target && tBall < tCushion) {
+    out.hitsBall = true;
+    out.targetNumber = target->number;
+    out.distance = tBall;
+    out.ghostX = cue.x + dx * tBall;
+    out.ghostZ = cue.z + dz * tBall;
+    // Normal do contato: do centro fantasma ao centro da bola alvo.
+    float nx = (target->x - out.ghostX) / contactR;
+    float nz = (target->z - out.ghostZ) / contactR;
+    float nl = std::hypot(nx, nz);
+    if (nl > 1e-9f) { nx /= nl; nz /= nl; }
+    out.targetDirX = nx;
+    out.targetDirZ = nz;
+    // Tangente da branca: mira menos a componente na normal.
+    float dn = dx * nx + dz * nz;
+    float tx = dx - dn * nx, tz = dz - dn * nz;
+    out.tangentScale = std::hypot(tx, tz);
+    if (out.tangentScale > 1e-4f) {
+      out.cueDirX = tx / out.tangentScale;
+      out.cueDirZ = tz / out.tangentScale;
+    }
+  } else {
+    out.distance = tCushion;
+    out.ghostX = cue.x + dx * tCushion;
+    out.ghostZ = cue.z + dz * tCushion;
+  }
+  return out;
+}
 
 // ---------- Regras por modo ----------
 struct Match {

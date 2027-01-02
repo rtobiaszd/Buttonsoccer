@@ -9,7 +9,7 @@ terceiros.
 
 OpenXR nativo (C++ + OpenGL ES 3), reaproveitando a base do Futebol de
 Botão VR: renderização, controles, rede local, háptico, zoom e
-realidade mista (passthrough).
+realidade aumentada (passthrough).
 
 ## Modos de jogo
 
@@ -32,8 +32,11 @@ No menu dentro do VR, aponte o controle e aperte o gatilho:
    jogando (abaixo).
 7. **Giro da mesa** — suave ou passos de 45 graus (abaixo).
 8. **Ajuda: controles** — resumo dos controles em pt-BR.
-9. **Modo VR / realidade mista** — alterna entre sala virtual e a mesa
-   sobre o ambiente real (passthrough do Quest 3, se disponível).
+9. **Realidade aumentada** — alterna entre o salão virtual e a mesa e
+   as peças sobre o seu ambiente real (passthrough, se o headset
+   suportar; se não suportar, o botão avisa). Salão, piso e paredes
+   virtuais somem nesse modo; HUD e menu continuam legíveis. Dá para
+   alternar no menu ou com **A/X durante a partida**, sem reiniciar.
 
 ### Como jogar de dois (dois Quest na mesma rede Wi-Fi)
 
@@ -82,13 +85,27 @@ impactos, proporcional à força.
   com travessas, diamantes incrustados com aro dourado, feltro com
   textura procedural e poço de luz quente, sala com piso de madeira,
   painéis e luminária de três cúpulas sobre a mesa, sombra suave no
-  piso. Física, modos e loja inalterados.
+  piso.
+- **Passada gráfica e física**: iluminação por pixel (três cúpulas
+  quentes da luminária + preenchimento frio + ambiente), materiais com
+  rugosidade/especular/ruído/veio — resina brilhante nas bolas com
+  faixa e número em calota esférica, feltro fosco com fiapo e brilho
+  encerado rasante, madeira envernizada com veio, latão metálico nas
+  caçapas, taco torneado afunilado com virola, ponteira de giz,
+  empunhadura e anéis —, oclusão de contato sob as bolas, reflexo no
+  feltro, sombra coerente do taco e o mesmo tratamento no modelo CC0
+  da mesa. Giro/zoom com suavização independente de fps e sem tremor
+  (na tacada, o analógico continua sendo o efeito). Física com atrito
+  de rolamento + arrasto, efeito que decai e morde na tabela, perda
+  tangencial no quique e restituição dependente da pancada, sem mudar
+  regras, modos, multiplayer nem loja.
 - **Menu e HUD (v0.3.0)**: menu principal organizado (jogar, sala 2P,
-  loja, giro da mesa, realidade mista, ajuda) com botões grandes,
+  loja, giro da mesa, realidade aumentada, ajuda) com botões grandes,
   destaque ao apontar e estado selecionado/indisponível visível; tela
   **Ajuda: controles**. HUD fixa no alto com placar/turno, moedas,
   mensagem e barra de força na tacada, sem tapar a mesa.
-- **Grip ou botão A/X**: reinicia a partida.
+- **Grip**: reinicia a partida.
+- **Botão A/X**: liga/desliga a realidade aumentada sem reiniciar.
 - **Botão B/Y**: volta ao menu e desconecta.
 
 ### Loja interna e moedas
@@ -196,7 +213,7 @@ Package `com.rtzd.bilhar.vr`, versão 0.5.0 (versionCode 6), com loja
 interna, giro ao redor da mesa, menu/HUD, som sintetizado e mesa
 profissional detalhada. Ainda não
 testado num headset de verdade: altura da mesa, sensação da tacada,
-volume/timbre do som, zoom, passthrough e descoberta na rede aguardam
+volume/timbre do som, zoom, realidade aumentada (passthrough) e descoberta na rede aguardam
 o teste nos dois Quest.
 
 ## Modelos 3D CC0 (v0.6.0)
@@ -215,3 +232,39 @@ talco flutuando no ar, feltro levemente encerado com reflexo das bolas,
 brilho especular e micro imperfeições nas bolas, sombra do taco, anéis no
 cabo, pó de giz no impacto, rastro na bola rápida e bloom leve na branca.
 Sem distorção de lente (conforto no headset). APK v0.7.0/versionCode 8.
+
+## Rolamento real das bolas (v0.8.0)
+
+As bolas rolam de verdade: orientação por quaternion integrada na
+física (deslocamento/raio em torno do eixo perpendicular ao rumo, mais
+giro vertical do efeito lateral), então faixa da listrada, calotas do
+número (nos dois polos, como bola real) e pontos da branca giram junto
+em vez de ficarem sempre no topo enquanto a bola desliza. Orientação
+inicial do triângulo variada mas legível; guest rola pelo deslocamento
+renderizado, sem mudar o protocolo de rede. APK v0.8.0/versionCode 9.
+
+## Passada gráfica forte (v0.8.0)
+
+Shader por pixel com luminária quente de três cúpulas, poço de luz
+sobre a mesa e especular por material (resina das bolas, feltro com
+microtextura e brilho encerado, madeira envernizada com veio, latão),
+bolas/taco/caçapas mais suaves e detalhados, oclusão de contato e
+reflexo no feltro, salão fechado, câmera amortecida independente de
+fps e física com arrasto, spin persistente e quique com perda
+tangencial. Botão "Realidade Aumentada" no menu (A/X alterna na
+partida, salão oculto no passthrough). Screenshots regeneradas em
+store-assets/. APK v0.8.0/versionCode 9.
+
+## Mira física legível (v0.9.0)
+
+A linha guia deixou de ser só discos retos ignorando contato:
+`bv::aimPreview` (pura e testada no host) calcula onde a branca para
+de verdade — primeiro contato com outra bola ativa (raio contra
+círculo de 2R) ou a tabela — e a mira desenha a guia tracejada até
+esse ponto, a bola fantasma translúcida com anel no contato, a saída
+da bola alvo tracejada na cor dela (clareada, legível até para a
+preta) e o desvio tangencial da branca (regra dos 90°, some no
+impacto frontal). Contorno escuro sob cada disco mantém a leitura em
+qualquer feltro e no passthrough. A previsão é reta: o efeito lateral
+continua curvando a bola de verdade depois da tacada. Sem mudar
+regras, física, rede ou loja. APK v0.9.0/versionCode 10.

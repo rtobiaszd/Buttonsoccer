@@ -476,8 +476,12 @@ struct Game {
       float k = std::min(1.0f, dt * 14.0f);
       for (size_t i = 0; i < match.table.balls.size() && i < 16; i++) {
         auto& b = match.table.balls[i];
-        renderX[i] += (b.x - renderX[i]) * k;
-        renderZ[i] += (b.z - renderZ[i]) * k;
+        float nx = renderX[i] + (b.x - renderX[i]) * k;
+        float nz = renderZ[i] + (b.z - renderZ[i]) * k;
+        // Guest rola a bola pelo deslocamento renderizado: mesmo
+        // rolamento do host sem mudar o protocolo STATE.
+        if (b.active) b.rollBy(nx - renderX[i], nz - renderZ[i]);
+        renderX[i] = nx; renderZ[i] = nz;
         renderActive[i] = b.active;
       }
       return;
@@ -573,14 +577,19 @@ struct App {
   int shopCategory = bv::kCatCue;
   std::string shopConfirmId;
   int hoverShopTab = -1, hoverShopItem = -1;
-  float zoom = 1.0f, zoomTarget = 1.0f;
+  orbitcam::ZoomCam zoomCam;          // zoom suave (independente de fps)
   orbitcam::OrbitCam orbit;           // giro ao redor da mesa (vista local)
   Mat4 baseViewProj = matIdentity();  // proj*view do olho, sem zoom/giro
+  Vec3 eyePos{0.0f, 1.6f, 0.0f};     // olho deste quadro (especular)
+  float spinSmooth = 0.0f;            // efeito filtrado durante a tacada
   bool passthroughAvailable = false;
-  bool mixedReality = false;
+  // Realidade aumentada (passthrough): mesa e pecas sobre o ambiente
+  // real, salao virtual oculto. Alterna sem reiniciar a partida.
+  bool augmentedReality = false;
+  float zoom() const { return zoomCam.value; }
 
   struct MenuItem { std::string label; int action; float y; };
-  // action: 0..3 modo vs IA/treino, 4 criar, 5 entrar, 6 loja, 7 VR/MR, 8 tipo sala, 9 giro, 10 ajuda
+  // action: 0..3 modo vs IA/treino, 4 criar, 5 entrar, 6 loja, 7 realidade aumentada, 8 tipo sala, 9 giro, 10 ajuda
   std::vector<MenuItem> menuItems() const {
     std::vector<MenuItem> items;
     float y = 1.84f;
@@ -597,9 +606,9 @@ struct App {
     add("SALA 2P: ENTRAR NA SALA", 5);
     add("LOJA DE TACOS E ITENS", 6);
     add(orbit.snap ? "GIRO DA MESA: [45 GRAUS]" : "GIRO DA MESA: [SUAVE]", 9);
-    add(!passthroughAvailable ? "REALIDADE MISTA: INDISPONIVEL"
-        : mixedReality ? "REALIDADE MISTA: [LIGADA]"
-                       : "REALIDADE MISTA: [DESLIGADA]", 7);
+    add(!passthroughAvailable ? "REALIDADE AUMENTADA: INDISPONIVEL"
+        : augmentedReality ? "REALIDADE AUMENTADA: [LIGADA]"
+                           : "REALIDADE AUMENTADA: [DESLIGADA]", 7);
     add("AJUDA: CONTROLES", 10);
     return items;
   }
@@ -615,7 +624,7 @@ struct App {
     float wx = ray.origin.x + ray.dir.x * t;
     float wz = ray.origin.z + ray.dir.z * t;
     float vx, vz;
-    orbitcam::screenToTable(orbit.yaw, zoom, wx, wz - kTableZ, vx, vz);
+    orbitcam::screenToTable(orbit.yaw, zoom(), wx, wz - kTableZ, vx, vz);
     if (game.isGuest()) { vx = -vx; vz = -vz; }
     outX = vx; outZ = vz;
     return true;
@@ -639,7 +648,8 @@ struct App {
     Mat4 toC = matIdentity(), fromC = matIdentity();
     toC.m[12] = center.x; toC.m[13] = center.y; toC.m[14] = center.z;
     fromC.m[12] = -center.x; fromC.m[13] = -center.y; fromC.m[14] = -center.z;
-    Mat4 rotScale = matCompose({0, 0, 0}, orbit.yaw, {zoom, zoom, zoom});
+    float z = zoom();
+    Mat4 rotScale = matCompose({0, 0, 0}, orbit.yaw, {z, z, z});
     return matMul(matMul(toC, rotScale), fromC);
   }
   // Paineis/HUD fixos: sem zoom nem giro, nunca tapam a mesa.
@@ -652,9 +662,40 @@ struct App {
   }
   Vec3 tablePointToScreen(Vec3 q) const {
     float sx, sz;
-    orbitcam::tableToScreen(orbit.yaw, zoom, q.x, q.z - kTableZ, sx, sz);
-    return {sx, kTableY + yOffset + (q.y - (kTableY + yOffset)) * zoom,
+    orbitcam::tableToScreen(orbit.yaw, zoom(), q.x, q.z - kTableZ, sx, sz);
+    return {sx, kTableY + yOffset + (q.y - (kTableY + yOffset)) * zoom(),
             kTableZ + sz};
+  }
+  // Inverso de tableMatrix para pontos/direcoes: leva olho e luminaria
+  // do mundo para o espaco em que a mesa e desenhada (antes do giro e
+  // do zoom), para o especular/pool ficarem parados no salao enquanto
+  // a mesa gira embaixo da luminaria.
+  Vec3 tableSpacePoint(Vec3 q) const {
+    Vec3 center{0, yOffset + kTableY, kTableZ};
+    float rx, rz;
+    orbitcam::rotatePoint(-orbit.yaw, q.x - center.x, q.z - center.z, rx, rz);
+    float z = zoom();
+    return {center.x + rx / z, center.y + (q.y - center.y) / z,
+            center.z + rz / z};
+  }
+  Vec3 tableSpaceDir(Vec3 d) const {
+    float rx, rz;
+    orbitcam::rotatePoint(-orbit.yaw, d.x, d.z, rx, rz);
+    return normalize(Vec3{rx, d.y, rz});
+  }
+  Vec3 lampPos() const { return {0.0f, 2.27f + yOffset, kTableZ}; }
+  // Alterna realidade aumentada sem tocar na partida (menu ou A/X).
+  void toggleAugmentedReality() {
+    if (!passthroughAvailable) {
+      game.message = "REALIDADE AUMENTADA NAO DISPONIVEL NESTE HEADSET";
+      game.sound(bvaudio::kError);
+      return;
+    }
+    augmentedReality = !augmentedReality;
+    game.message = augmentedReality
+        ? "REALIDADE AUMENTADA LIGADA: MESA NO SEU AMBIENTE"
+        : "MODO VR: SALAO VIRTUAL";
+    game.sound(bvaudio::kClick);
   }
 
   void handleInput(const HandInput hands[2], float dt) {
@@ -664,21 +705,22 @@ struct App {
     // Analogico: cima/baixo zoom; esquerda/direita gira ao redor da mesa
     // (durante a tacada, esquerda/direita vira efeito e o giro congela).
     // Clique no analogico volta a vista original.
-    float orbitAxis = 0;
+    float orbitAxis = 0, zoomAxis = 0;
     for (int h = 0; h < 2; h++) {
-      float axis = hands[h].thumbY;
-      if (std::fabs(axis) > 0.35f && !game.aiming)
-        zoomTarget = bv::clampZoom(zoomTarget + axis * dt * 0.8f);
+      if (std::fabs(hands[h].thumbY) > std::fabs(zoomAxis))
+        zoomAxis = hands[h].thumbY;
       if (std::fabs(hands[h].thumbX) > std::fabs(orbitAxis))
         orbitAxis = hands[h].thumbX;
       if (hands[h].thumbPressed) {
-        zoomTarget = 1.0f;
+        zoomCam.reset();
         orbit.reset();
         game.message = "VISTA ORIGINAL";
       }
     }
+    // Durante a tacada o giro/zoom congela e esquerda/direita vira
+    // efeito na branca (spinSmooth abaixo); fora dela, gira e da zoom.
     orbit.update(orbitAxis, dt, game.aiming);
-    zoom += (zoomTarget - zoom) * std::min(1.0f, dt * 5.0f);
+    zoomCam.update(zoomAxis, dt, game.aiming);
 
     for (int h = 0; h < 2; h++) {
       const HandInput& in = hands[h];
@@ -712,13 +754,8 @@ struct App {
                 game.gameMode = (game.gameMode + 1) % 4;
                 game.message = std::string("TIPO DA SALA: ") + bv::modeName(game.gameMode);
               } else if (a == 7) {
-                if (passthroughAvailable) {
-                  mixedReality = !mixedReality;
-                  game.message = mixedReality ? "REALIDADE MISTA LIGADA" : "MODO VR COMPLETO";
-                } else {
-                  game.message = "REALIDADE MISTA NAO DISPONIVEL NESTE HEADSET";
-                  game.pulse(h, 0.25f, 0.08f);
-                }
+                if (!passthroughAvailable) game.pulse(h, 0.25f, 0.08f);
+                toggleAugmentedReality();
               }
               return;
             }
@@ -824,7 +861,8 @@ struct App {
       }
       // Jogando
       if (in.secondaryPressed) { game.toMenu(); return; }
-      if (in.gripPressed || in.primaryPressed) game.requestReset();
+      if (in.gripPressed) game.requestReset();
+      if (in.primaryPressed) toggleAugmentedReality();
       bool canAim = game.myTurn() && game.phase == kAim && !game.match.over &&
                     game.match.table.cue().active &&
                     (game.role != kGuest || game.guestConnected) &&
@@ -845,6 +883,8 @@ struct App {
           game.aimStartX = game.aimCurX = px;
           game.aimStartZ = game.aimCurZ = pz;
           game.power = 0;
+          spinSmooth = 0.0f;
+          game.spin = 0.0f;
           game.pulse(h, 0.3f, 0.03f);
           game.sound(bvaudio::kChalk);
           game.message = "PUXE O TACO E SOLTE O GATILHO";
@@ -856,7 +896,10 @@ struct App {
         float pull = (game.aimStartX - game.aimCurX) * game.aimDx +
                      (game.aimStartZ - game.aimCurZ) * game.aimDz;
         game.power = std::max(0.0f, std::min(1.0f, pull / 0.38f));
-        game.spin = std::max(-1.0f, std::min(1.0f, in.thumbX));
+        // Efeito no analogico durante a tacada: filtro leve anti-tremor
+        // (constante de tempo curta, nao atrasa o ajuste fino).
+        spinSmooth = orbitcam::damp(spinSmooth, in.thumbX, dt, 22.0f);
+        game.spin = std::max(-1.0f, std::min(1.0f, spinSmooth));
         if (in.triggerReleased) {
           float pw = game.power, sp = game.spin;
           float dx = game.aimDx, dz = game.aimDz;
@@ -876,61 +919,126 @@ struct App {
 
   void drawScene(const HandInput hands[2]) {
     Renderer& r = renderer;
-    r.beginFrame(baseViewProj);  // sala fixa
     auto W = [&](float x, float y, float z) { return Vec3{x, y + yOffset, z}; };
-    if (!mixedReality) {
-      // Sala de bilhar: piso de madeira em tabuas, parede com paineis e
-      // luminaria de tres cupulas sobre a mesa (visual original, por codigo).
-      for (int i = 0; i < 12; i++) {
+    const Vec3 fillDir{-0.55f, 0.50f, 0.80f};
+    // Sala fixa no mundo: olho e luminaria nas coordenadas reais.
+    r.beginFrame(baseViewProj);
+    r.setLighting(eyePos, lampPos(), {0, 0, 1}, fillDir);
+    if (!augmentedReality) {
+      // Sala de bilhar: piso de madeira em tabuas com veio e verniz,
+      // parede com paineis e luminaria de tres cupulas sobre a mesa.
+      // Na realidade aumentada tudo isto some: fica so a mesa e as
+      // pecas sobre o ambiente real (passthrough).
+      Material floorMat = matWoodSatin();
+      floorMat.roughness = 0.42f;
+      for (int i = 0; i < 28; i++) {
         float tone = 0.85f + 0.3f * std::fabs(std::sin(i * 1.7f));
-        r.box(W(-3.3f + i * 0.6f, -0.05f, -1.2f), {0.58f, 0.1f, 8},
-              {0.30f * tone, 0.19f * tone, 0.11f * tone});
+        r.box(W(-8.1f + i * 0.6f, -0.05f, -0.7f), {0.58f, 0.1f, 10},
+              {0.30f * tone, 0.19f * tone, 0.11f * tone}, floorMat);
       }
-      r.box(W(0, 1.6f, -3.8f), {8, 3.2f, 0.1f}, {0.10f, 0.16f, 0.13f});
-      for (int i = 0; i < 5; i++)  // paineis com moldura dourada
+      Material wallMat = matMatte(0.92f);
+      wallMat.noise = 0.10f;
+      r.box(W(0, 1.6f, -3.8f), {11, 3.2f, 0.1f}, {0.10f, 0.16f, 0.13f}, wallMat);
+      // Paredes laterais e teto com vigas: olhar para o lado nao cai
+      // no vazio (o salao fecha ao redor da mesa).
+      for (float sx : {-4.9f, 4.9f}) {
+        r.box(W(sx, 1.6f, -0.7f), {0.1f, 3.2f, 7.0f}, {0.09f, 0.14f, 0.115f},
+              wallMat);
+        for (int i = 0; i < 3; i++)
+          r.box(W(sx * 0.985f, 1.75f, -3.0f + i * 1.6f),
+                {0.04f, 1.55f, 1.15f},
+                i % 2 ? Color{0.13f, 0.22f, 0.17f}
+                      : Color{0.16f, 0.13f, 0.10f},
+                matWoodSatin());
+      }
+      r.box(W(0, 3.22f, -0.7f), {10.0f, 0.1f, 7.0f}, {0.08f, 0.07f, 0.06f},
+            wallMat);
+      for (int i = 0; i < 4; i++)
+        r.box(W(0, 3.12f, -3.2f + i * 1.35f), {10.0f, 0.12f, 0.18f},
+              {0.20f, 0.13f, 0.08f}, matWoodSatin());
+      // Rodape e sanca dourada fechando a parede.
+      r.box(W(0, 0.07f, -3.73f), {11, 0.14f, 0.05f}, {0.16f, 0.10f, 0.06f},
+            matWoodVarnish());
+      r.box(W(0, 3.02f, -3.73f), {11, 0.06f, 0.05f}, {0.72f, 0.55f, 0.25f},
+            matMetal(0.38f));
+      for (int i = 0; i < 5; i++) {  // paineis com moldura dourada
+        Material panelMat = matWoodSatin();
+        panelMat.grain = 0.35f;
         r.box(W(-2.8f + i * 1.4f, 1.75f, -3.73f), {1.15f, 1.55f, 0.04f},
-              i % 2 ? Color{0.13f, 0.22f, 0.17f} : Color{0.16f, 0.13f, 0.10f});
-      for (int i = 0; i < 5; i++)
+              i % 2 ? Color{0.13f, 0.22f, 0.17f} : Color{0.16f, 0.13f, 0.10f},
+              panelMat);
         r.box(W(-2.8f + i * 1.4f, 2.55f, -3.70f), {1.15f, 0.035f, 0.03f},
-              {0.72f, 0.55f, 0.25f});
-      // Luminaria: barra, tres cupulas verdes com interior quente e cabos.
+              {0.72f, 0.55f, 0.25f}, matMetal(0.38f));
+        r.box(W(-2.8f + i * 1.4f, 0.95f, -3.70f), {1.15f, 0.035f, 0.03f},
+              {0.72f, 0.55f, 0.25f}, matMetal(0.38f));
+      }
+      // Luminaria: barra, tres cupulas de esmalte verde com interior
+      // quente emissivo, lampadas brilhantes e cabos.
+      Material enamel;
+      enamel.roughness = 0.30f; enamel.specular = 0.55f;
+      enamel.noise = 0.03f; enamel.fresnel = 0.30f;
+      Material brass = matMetal(0.32f);
       r.beam(W(0, 3.05f, kTableZ - 0.85f), W(0, 3.05f, kTableZ + 0.85f),
-             0.035f, {0.18f, 0.14f, 0.08f});
+             0.035f, {0.30f, 0.22f, 0.12f}, brass);
       for (float lz : {-0.85f, 0.0f, 0.85f}) {
         r.cyl(W(0, 2.72f, kTableZ + lz), {0.018f, 0.66f, 0.018f},
-              {0.12f, 0.10f, 0.08f});
-        r.disc(W(0, 2.38f, kTableZ + lz), 0.52f, 0.16f, {0.05f, 0.32f, 0.20f});
-        r.disc(W(0, 2.31f, kTableZ + lz), 0.44f, 0.05f, {0.98f, 0.82f, 0.45f});
-        r.sphere(W(0, 2.27f, kTableZ + lz), 0.11f, {1.0f, 0.92f, 0.68f});
+              {0.12f, 0.10f, 0.08f}, matMatte(0.7f));
+        r.disc(W(0, 2.38f, kTableZ + lz), 0.52f, 0.16f, {0.05f, 0.32f, 0.20f},
+               enamel);
+        r.torus(W(0, 2.315f, kTableZ + lz), 0.50f, 0.30f,
+                {0.85f, 0.65f, 0.28f}, brass);
+        r.disc(W(0, 2.31f, kTableZ + lz), 0.44f, 0.05f, {0.98f, 0.82f, 0.45f},
+               matEmissive({0.55f, 0.38f, 0.16f}));
+        r.sphere(W(0, 2.27f, kTableZ + lz), 0.11f, {1.0f, 0.92f, 0.68f},
+                 matEmissive({0.85f, 0.62f, 0.30f}, 0.25f));
       }
       // Plateia discreta do salao: fileiras laterais/fundo, tons escuros,
       // balanco leve (baixo poly, sem tapar a mesa).
       {
         const Color kSuit[4] = {{0.16f,0.16f,0.22f},{0.22f,0.18f,0.16f},
                                 {0.14f,0.22f,0.20f},{0.28f,0.22f,0.28f}};
+        Material cloth = matMatte(0.95f);
+        Material skin;
+        skin.roughness = 0.55f; skin.specular = 0.18f; skin.noise = 0.03f;
+        auto person = [&](float x, float z, float bob, Color suit) {
+          // Torso arredondado sentado no banco, cabeca encostada.
+          r.ellipsoidRot(W(x, 0.74f + bob, z), {0.24f, 0.46f, 0.17f}, 0.0f,
+                         suit, cloth);
+          r.sphere(W(x, 1.06f + bob, z), 0.115f, {0.80f, 0.62f, 0.48f},
+                   skin);
+        };
+        r.box(W(0, 0.42f, -3.48f), {6.6f, 0.10f, 0.34f},
+              {0.20f, 0.13f, 0.08f}, matWoodSatin());
+        for (float sx : {-2.88f, 2.88f})
+          r.box(W(sx, 0.42f, -1.65f), {0.34f, 0.10f, 3.0f},
+                {0.20f, 0.13f, 0.08f}, matWoodSatin());
         for (int i = 0; i < 26; i++) {
           float x = -3.1f + i * 0.25f;
           if (std::fabs(x) < 1.15f) continue;
           float bob = std::sin(game.fxTime * 1.6f + i * 2.3f) * 0.012f;
-          r.box(W(x, 0.78f + bob, -3.45f), {0.17f, 0.42f, 0.14f}, kSuit[i % 4]);
-          r.sphere(W(x, 1.08f + bob, -3.45f), 0.11f, {0.80f, 0.62f, 0.48f});
+          person(x, -3.45f, bob, kSuit[i % 4]);
         }
         for (float sx : {-2.85f, 2.85f})
           for (int i = 0; i < 7; i++) {
             float bob = std::sin(game.fxTime * 1.4f + i * 1.9f + sx) * 0.010f;
-            r.box(W(sx, 0.78f + bob, -2.9f + i * 0.42f),
-                  {0.17f, 0.42f, 0.14f}, kSuit[(i + (sx > 0 ? 1 : 0)) % 4]);
-            r.sphere(W(sx, 1.08f + bob, -2.9f + i * 0.42f), 0.11f,
-                     {0.80f, 0.62f, 0.48f});
+            person(sx, -2.9f + i * 0.42f, bob,
+                   kSuit[(i + (sx > 0 ? 1 : 0)) % 4]);
           }
       }
-      // Feixe suave e halo (bloom leve) da luminaria + talco no ar
+      // Feixe suave e halo (bloom leve) da luminaria + talco no ar.
+      // Emissivo: nao depende da normal, nao vira mancha chapada.
+      Material glow = matEmissive({0.30f, 0.21f, 0.10f}, 1.0f);
+      glow.specular = 0.0f; glow.fresnel = 0.0f;
       for (float lz : {-0.85f, 0.0f, 0.85f}) {
         r.alphaSphere(W(0, 2.30f, kTableZ + lz), {0.62f, 0.34f, 0.62f},
-                      {1.0f, 0.85f, 0.55f}, 0.16f);
-        r.alphaBeam(W(0, 2.28f, kTableZ + lz), W(0, kTableY + 0.02f, kTableZ + lz),
-                    0.85f, {1.0f, 0.85f, 0.55f}, 0.045f);
+                      {1.0f, 0.85f, 0.55f}, 0.08f, true, glow);
+        // Cone de luz como elipsoide vertical suave (sem placa).
+        r.alphaEllipsoidRot(W(0, 1.55f, kTableZ + lz),
+                            {0.78f, 1.55f, 0.78f}, 0.0f,
+                            {1.0f, 0.85f, 0.55f}, 0.025f, true, glow);
       }
+      Material dust = matEmissive({0.30f, 0.28f, 0.22f}, 1.0f);
+      dust.specular = 0.0f;
       for (int i = 0; i < 42; i++) {
         float mx = std::sin(i * 127.1f) * 43758.5453f;
         mx = (mx - std::floor(mx) - 0.5f) * 1.7f;
@@ -938,28 +1046,41 @@ struct App {
         mz = kTableZ + (mz - std::floor(mz) - 0.5f) * 2.7f;
         float my = 1.05f + std::fmod(i * 0.37f + game.fxTime * 0.03f, 1.15f);
         r.alphaSphere(W(mx + std::sin(game.fxTime * 0.5f + i) * 0.03f, my, mz),
-                      {0.012f, 0.012f, 0.012f}, {0.95f, 0.92f, 0.85f}, 0.35f);
+                      {0.012f, 0.012f, 0.012f}, {0.95f, 0.92f, 0.85f}, 0.32f,
+                      true, dust);
       }
-      // Trofeu CC0 no canto da sala
+      // Trofeu CC0 no canto da sala, ouro metalico com especular real.
       if (modelTrophy.loaded)
         r.drawModel(modelTrophy,
                     matCompose(W(2.35f, 0.0f, -3.15f), -0.35f,
-                               {0.55f, 0.55f, 0.55f}));
+                               {0.55f, 0.55f, 0.55f}),
+                    {1, 1, 1}, matMetal(0.24f));
     }
-    r.beginFrame(matMul(baseViewProj, tableMatrix()));  // mesa gira/zoom
+    // Mesa gira/zoom: olho e luminaria convertidos para o espaco da
+    // mesa, para luz e especular ficarem fixos no salao (e, na
+    // realidade aumentada, a luz virtual continua coerente).
+    r.beginFrame(matMul(baseViewProj, tableMatrix()));
+    r.setLighting(tableSpacePoint(eyePos), tableSpacePoint(lampPos()),
+                  tableSpaceDir({0, 0, 1}), tableSpaceDir(fillDir));
     drawTable(r, W);
     drawBalls(r);
     drawFx(r);
     if (game.screen == kPlay && game.phase == kAim && game.myTurn() &&
         game.match.table.cue().active)
       drawAim(r);
-    r.beginFrame(matMul(baseViewProj, panelMatrix()));  // paineis na frente
+    // Paineis/HUD fixos na frente, sem iluminacao: legiveis tanto no
+    // salao quanto sobre o ambiente real da realidade aumentada.
+    r.beginFrame(matMul(baseViewProj, panelMatrix()));
+    r.setLighting(eyePos, lampPos(), {0, 0, 1}, fillDir);
+    r.setLit(false);
     if (game.screen == kPlay || game.screen == kShop) drawPanel(r, W);
     if (game.screen == kMenu) drawMenu(r, W);
     if (game.screen == kShop) drawShop(r, W);
     if (game.screen == kHelp) drawHelp(r, W);
     // Raios dos controles: posicao fisica da mao, fim na mesa girada.
     r.beginFrame(baseViewProj);
+    r.setLighting(eyePos, lampPos(), {0, 0, 1}, fillDir);
+    r.setLit(false);
     for (int h = 0; h < 2; h++) {
       if (!hands[h].ray.valid) continue;
       Vec3 a = hands[h].ray.origin + Vec3{0, yOffset, 0};
@@ -967,8 +1088,17 @@ struct App {
       float px, pz;
       if (rayToTable(hands[h].ray, px, pz))
         b = tablePointToScreen(physToWorld(px, pz, kTableY + 0.01f));
-      r.beam(a, b, 0.004f, h == 0 ? Color{0.35f, 0.65f, 0.95f} : Color{0.95f, 0.55f, 0.30f});
-      r.sphere(a, 0.035f, {0.25f, 0.27f, 0.32f});
+      Color rayCol = h == 0 ? Color{0.35f, 0.65f, 0.95f}
+                            : Color{0.95f, 0.55f, 0.30f};
+      r.beam(a, b, 0.004f, rayCol,
+             matEmissive({rayCol.r * 0.35f, rayCol.g * 0.35f,
+                          rayCol.b * 0.35f}));
+      Material handMat;
+      handMat.roughness = 0.35f; handMat.specular = 0.45f;
+      handMat.fresnel = 0.25f;
+      r.setLit(true);
+      r.sphere(a, 0.035f, {0.25f, 0.27f, 0.32f}, handMat);
+      r.setLit(false);
     }
   }
 
@@ -990,321 +1120,541 @@ struct App {
       if (feltItem->variant == 0 && game.match.table.mode == bv::kPool8)
         felt = {0.05f, 0.32f, 0.55f};
     }
-    Color feltDark = {felt.r * 0.82f, felt.g * 0.82f, felt.b * 0.82f};
-    // Sombra suave da mesa no piso (camadas concentricas, sem alpha).
-    for (int i = 0; i < 3; i++) {
-      float grow = 0.16f - i * 0.05f;
-      float tone = 0.55f + i * 0.16f;
-      r.box(W(0.05f, 0.004f + i * 0.002f, kTableZ + 0.05f),
-            {tableW + grow, 0.004f, tableL + grow},
-            {0.16f * tone, 0.10f * tone, 0.06f * tone});
+    // Faixas de corte do feltro bem sutis; a textura de verdade (fiapo,
+    // manchas, brilho encerado rasante) vem do material no shader.
+    Color feltDark = {felt.r * 0.94f, felt.g * 0.94f, felt.b * 0.94f};
+    const Material feltMat = matFelt();
+    Material cushionMat = matFelt();
+    cushionMat.roughness = 0.90f;
+    const Material woodMat = matWoodVarnish();
+    const Material woodDarkMat = matWoodSatin();
+    const Material brassMat = matMetal(0.30f);
+    if (augmentedReality) {
+      // Sombra de contato suave sob a mesa sobre o piso real (sem
+      // deteccao de plano: blob translucido no nivel do chao virtual
+      // ancora a mesa no ambiente).
+      Material shadowMat = matMatte(1.0f);
+      shadowMat.specular = 0.0f; shadowMat.fresnel = 0.0f;
+      r.alphaEllipsoidRot(W(0.04f, 0.012f, kTableZ + 0.04f),
+                          {tableW + 0.55f, 0.02f, tableL + 0.55f}, 0.0f,
+                          {0.02f, 0.02f, 0.02f}, 0.30f, false, shadowMat);
+      r.alphaEllipsoidRot(W(0.02f, 0.016f, kTableZ + 0.02f),
+                          {tableW + 0.25f, 0.02f, tableL + 0.25f}, 0.0f,
+                          {0.02f, 0.02f, 0.02f}, 0.30f, false, shadowMat);
+    } else {
+      // Sombra suave da mesa no piso do salao (camadas concentricas).
+      for (int i = 0; i < 3; i++) {
+        float grow = 0.16f - i * 0.05f;
+        float tone = 0.72f + i * 0.10f;
+        r.box(W(0.05f, 0.004f + i * 0.002f, kTableZ + 0.05f),
+              {tableW + grow, 0.004f, tableL + grow},
+              {0.16f * tone, 0.10f * tone, 0.06f * tone}, matMatte(0.95f));
+      }
     }
     // Mesa de sinuca CC0 (madeira, pernas torneadas, cacapas com rede),
     // escalada para a area de jogo: eixo longo do modelo vira o Z da mesa
     // e o feltro do modelo fica sob o feltro equipado da loja (desenhado
-    // a seguir, na cor do item). Sem o asset, corpo procedural completo.
+    // a seguir, na cor do item). Mesmo shader/material da cena: verniz
+    // com especular da luminaria sobre a textura. Sem o asset, corpo
+    // procedural completo.
     const bool useModel = modelTable.loaded;
     if (useModel) {
+      Material modelMat;
+      modelMat.roughness = 0.38f; modelMat.specular = 0.45f;
+      modelMat.noise = 0.03f; modelMat.noiseScale = 200.0f;
+      modelMat.fresnel = 0.22f;
       r.drawModel(modelTable,
                   matCompose(W(0, 0.0f, kTableZ), 1.5707963f,
                              {tableL / 1.883f, kTableY / 0.619f,
-                              tableW / 1.109f}));
+                              tableW / 1.109f}),
+                  {1, 1, 1}, modelMat);
     }
     if (!useModel) {
     // Corpo com avental, filete dourado e blocos de canto.
-    r.box(W(0, kTableY - 0.09f, kTableZ), {tableW, 0.14f, tableL}, woodDark);
+    r.box(W(0, kTableY - 0.09f, kTableZ), {tableW, 0.14f, tableL}, woodDark,
+          woodDarkMat);
     r.box(W(0, kTableY - 0.045f, kTableZ), {tableW + 0.03f, 0.025f, tableL + 0.03f},
-          wood);
+          wood, woodMat);
     r.box(W(0, kTableY - 0.155f, kTableZ), {tableW + 0.015f, 0.018f, tableL + 0.015f},
-          {0.72f, 0.55f, 0.25f});
+          {0.85f, 0.65f, 0.28f}, brassMat);
     // Pernas torneadas: pilha de cilindros de raios alternados + pe e travessas.
     for (float sx : {-tableW * 0.42f, tableW * 0.42f})
       for (float sz : {-tableL * 0.42f, tableL * 0.42f}) {
         float lx = sx, lz = kTableZ + sz;
-        r.box(W(lx, kTableY - 0.20f, lz), {0.19f, 0.10f, 0.19f}, woodDark);
+        r.box(W(lx, kTableY - 0.20f, lz), {0.19f, 0.10f, 0.19f}, woodDark,
+              woodDarkMat);
         const float kTurn[6][2] = {{0.085f,0.10f},{0.060f,0.09f},{0.078f,0.10f},
                                    {0.055f,0.10f},{0.072f,0.09f},{0.088f,0.08f}};
         float ly = kTableY - 0.25f;
         for (auto& seg : kTurn) {
           ly -= seg[1] * 0.5f;
           r.cyl(W(lx, ly, lz), {seg[0] * 2, seg[1], seg[0] * 2},
-                ly > kTableY - 0.45f ? wood : woodDark);
+                ly > kTableY - 0.45f ? wood : woodDark,
+                ly > kTableY - 0.45f ? woodMat : woodDarkMat);
           ly -= seg[1] * 0.5f;
         }
-        r.cyl(W(lx, 0.035f, lz), {0.21f, 0.07f, 0.21f}, woodDark);
-        r.ring(W(lx, 0.075f, lz), 0.20f, {0.72f, 0.55f, 0.25f});
+        r.cyl(W(lx, 0.035f, lz), {0.21f, 0.07f, 0.21f}, woodDark, woodDarkMat);
+        r.torus(W(lx, 0.075f, lz), 0.20f, 0.45f, {0.85f, 0.65f, 0.28f},
+                brassMat);
       }
     for (float sx : {-tableW * 0.42f, tableW * 0.42f})  // travessas laterais
-      r.box(W(sx, 0.16f, kTableZ), {0.07f, 0.09f, tableL * 0.84f}, woodDark);
+      r.box(W(sx, 0.16f, kTableZ), {0.07f, 0.09f, tableL * 0.84f}, woodDark,
+            woodDarkMat);
     for (float sz : {-tableL * 0.42f, tableL * 0.42f})
-      r.box(W(0, 0.16f, kTableZ + sz), {tableW * 0.84f, 0.09f, 0.07f}, woodDark);
+      r.box(W(0, 0.16f, kTableZ + sz), {tableW * 0.84f, 0.09f, 0.07f}, woodDark,
+            woodDarkMat);
     }  // fim do corpo procedural da mesa
-    // Feltro com faixas
+    // Feltro: faixas sutis + material com fiapo/ruido e poco de luz
+    // quente da luminaria (shader). Sem as 90 caixinhas de "fiapo" de
+    // antes: menos draw calls e textura de verdade por pixel.
     for (int i = 0; i < 8; i++) {
       float z0 = -bv::kHalfL + i * (bv::kHalfL * 2 / 8.0f);
       r.box(W(0, kTableY - 0.005f, kTableZ + z0 + bv::kHalfL / 8.0f),
             {bv::kHalfW * 2, 0.02f, bv::kHalfL * 2 / 8.0f + 0.002f},
-            i % 2 ? felt : feltDark);
+            i % 2 ? felt : feltDark, feltMat);
     }
-    // Textura procedural do feltro: fiapos deterministas + poco de luz
-    // quente da luminaria no centro (tons do feltro equipado).
-    {
-      Color feltLight{std::min(1.0f, felt.r * 1.35f + 0.05f),
-                      std::min(1.0f, felt.g * 1.28f + 0.05f),
-                      std::min(1.0f, felt.b * 1.15f + 0.02f)};
-      r.box(W(0, kTableY + 0.0035f, kTableZ),
-            {bv::kHalfW * 1.45f, 0.003f, bv::kHalfL * 1.55f}, feltLight);
-      r.box(W(0, kTableY + 0.0045f, kTableZ),
-            {bv::kHalfW * 1.05f, 0.003f, bv::kHalfL * 1.15f},
-            {std::min(1.0f, feltLight.r * 1.12f),
-             std::min(1.0f, feltLight.g * 1.10f), feltLight.b});
-      for (int i = 0; i < 90; i++) {
-        float fx = std::sin(i * 127.1f) * 43758.5453f;
-        fx = fx - std::floor(fx);
-        float fz = std::sin(i * 311.7f) * 12543.123f;
-        fz = fz - std::floor(fz);
-        float tone = (i % 2 ? 1.10f : 0.88f);
-        r.box(W(-bv::kHalfW + fx * bv::kHalfW * 2, kTableY + 0.0055f,
-                kTableZ - bv::kHalfL + fz * bv::kHalfL * 2),
-              {0.035f, 0.002f, 0.006f},
-              {felt.r * tone, felt.g * tone, felt.b * tone},
-              fx * 3.14f);
-      }
-    }
-    // Feltro levemente encerado: reflexo quente da luminaria no centro
-    r.alphaBox(W(0, kTableY + 0.0075f, kTableZ),
-               {bv::kHalfW * 1.25f, 0.002f, bv::kHalfL * 1.45f},
-               {1.0f, 0.88f, 0.60f}, 0.08f);
-    // Tabelas (almofadas) e moldura de madeira
+    // Tabelas (almofadas) e moldura de madeira envernizada.
     float cushionY = kTableY + 0.022f;
     for (float sx : {-1.0f, 1.0f}) {
       if (!useModel)
         r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY, kTableZ),
-              {railW, 0.055f, tableL}, wood);
+              {railW, 0.055f, tableL}, wood, woodMat);
       r.box(W(sx * (bv::kHalfW + 0.018f), cushionY, kTableZ),
-            {0.036f, 0.045f, bv::kHalfL * 2}, feltDark);
+            {0.036f, 0.045f, bv::kHalfL * 2}, feltDark, cushionMat);
     }
     for (float sz : {-1.0f, 1.0f}) {
       if (!useModel)
         r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
-              {tableW, 0.055f, railW}, wood);
+              {tableW, 0.055f, railW}, wood, woodMat);
       r.box(W(0, cushionY, kTableZ + sz * (bv::kHalfL + 0.018f)),
-            {bv::kHalfW * 2, 0.045f, 0.036f}, feltDark);
+            {bv::kHalfW * 2, 0.045f, 0.036f}, feltDark, cushionMat);
     }
-    // Nariz da almofada mais claro e bisel brilhante da moldura.
+    // Nariz arredondado da almofada (cilindro ao longo da tabela, onde
+    // a bola bate) e bisel da moldura com filete de latao.
     {
-      Color nose{std::min(1.0f, felt.r * 1.25f), std::min(1.0f, felt.g * 1.22f),
-                 std::min(1.0f, felt.b * 1.15f)};
-      Color bevel{std::min(1.0f, wood.r * 1.45f + 0.06f),
-                  std::min(1.0f, wood.g * 1.40f + 0.04f),
-                  std::min(1.0f, wood.b * 1.30f + 0.02f)};
+      Color nose{std::min(1.0f, felt.r * 1.18f), std::min(1.0f, felt.g * 1.15f),
+                 std::min(1.0f, felt.b * 1.10f)};
       for (float sx : {-1.0f, 1.0f}) {
-        r.box(W(sx * (bv::kHalfW + 0.008f), cushionY + 0.018f, kTableZ),
-              {0.016f, 0.014f, bv::kHalfL * 2}, nose);
-        r.box(W(sx * (bv::kHalfW + railW - 0.008f), cushionY + 0.030f, kTableZ),
-              {0.016f, 0.008f, tableL}, bevel);
+        r.rod(W(sx * (bv::kHalfW + 0.004f), cushionY + 0.016f,
+                kTableZ - bv::kHalfL),
+              W(sx * (bv::kHalfW + 0.004f), cushionY + 0.016f,
+                kTableZ + bv::kHalfL),
+              0.011f, nose, cushionMat);
+        r.rod(W(sx * (bv::kHalfW + railW - 0.006f), cushionY + 0.028f,
+                kTableZ - tableL * 0.5f),
+              W(sx * (bv::kHalfW + railW - 0.006f), cushionY + 0.028f,
+                kTableZ + tableL * 0.5f),
+              0.0045f, {0.85f, 0.65f, 0.28f}, brassMat);
       }
       for (float sz : {-1.0f, 1.0f}) {
-        r.box(W(0, cushionY + 0.018f, kTableZ + sz * (bv::kHalfL + 0.008f)),
-              {bv::kHalfW * 2, 0.014f, 0.016f}, nose);
-        r.box(W(0, cushionY + 0.030f, kTableZ + sz * (bv::kHalfL + railW - 0.008f)),
-              {tableW, 0.008f, 0.016f}, bevel);
+        r.rod(W(-bv::kHalfW, cushionY + 0.016f,
+                kTableZ + sz * (bv::kHalfL + 0.004f)),
+              W(bv::kHalfW, cushionY + 0.016f,
+                kTableZ + sz * (bv::kHalfL + 0.004f)),
+              0.011f, nose, cushionMat);
+        r.rod(W(-tableW * 0.5f, cushionY + 0.028f,
+                kTableZ + sz * (bv::kHalfL + railW - 0.006f)),
+              W(tableW * 0.5f, cushionY + 0.028f,
+                kTableZ + sz * (bv::kHalfL + railW - 0.006f)),
+              0.0045f, {0.85f, 0.65f, 0.28f}, brassMat);
       }
     }
-    if (!useModel) {
-    // Veios/faixas nas molduras laterais, no tom da moldura equipada.
-    for (int i = 0; i < 12; i++) {
-      float z = -tableL * 0.5f + (i + 0.5f) * tableL / 12.0f;
-      float tone = 0.85f + 0.30f * std::fabs(std::sin(i * 2.3f));
-      for (float sx : {-1.0f, 1.0f})
-        r.box(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.029f, kTableZ + z),
-              {railW - 0.01f, 0.004f, tableL / 12.0f - 0.006f},
-              {wood.r * tone, wood.g * tone, wood.b * tone});
-    }
-    for (int i = 0; i < 8; i++) {  // veios nas molduras das pontas
-      float x = -tableW * 0.5f + (i + 0.5f) * tableW / 8.0f;
-      float tone = 0.85f + 0.30f * std::fabs(std::cos(i * 2.9f));
-      for (float sz : {-1.0f, 1.0f})
-        r.box(W(x, cushionY + 0.029f, kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
-              {tableW / 8.0f - 0.006f, 0.004f, railW - 0.01f},
-              {wood.r * tone, wood.g * tone, wood.b * tone});
-    }
-    }  // fim dos veios procedurais
-    // Bloco de giz equipado sobre a moldura (cor muda com o item).
+    // Bloco de giz equipado sobre a moldura (cor muda com o item),
+    // giz poroso fosco com topo gasto.
     if (const bv::ShopItem* chalk = game.prog.equippedItem(bv::kCatChalk)) {
       r.box(W(bv::kHalfW + railW * 0.5f, cushionY + 0.045f, kTableZ - 0.55f),
             {0.045f, 0.030f, 0.045f},
-            {chalk->color.r, chalk->color.g, chalk->color.b});
+            {chalk->color.r, chalk->color.g, chalk->color.b}, matChalk());
       r.box(W(bv::kHalfW + railW * 0.5f, cushionY + 0.062f, kTableZ - 0.55f),
             {0.036f, 0.006f, 0.036f},
-            {chalk->color2.r, chalk->color2.g, chalk->color2.b});
+            {chalk->color2.r, chalk->color2.g, chalk->color2.b}, matChalk());
     }
-    // Diamantes nas tabelas
+    // Diamantes nas tabelas: aro de latao + incrustacao clara brilhante.
+    Material inlayMat;
+    inlayMat.roughness = 0.18f; inlayMat.specular = 0.65f;
+    inlayMat.noise = 0.01f; inlayMat.fresnel = 0.35f;
     for (int i = -3; i <= 3; i++) {
       if (i == 0) continue;
       for (float sx : {-1.0f, 1.0f}) {
-        r.disc(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.031f,
+        r.torus(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.030f,
+                  kTableZ + i * bv::kHalfL / 4.0f),
+                0.028f, 0.35f, {0.85f, 0.65f, 0.28f}, brassMat);
+        r.disc(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.032f,
                  kTableZ + i * bv::kHalfL / 4.0f),
-               0.026f, 0.004f, {0.72f, 0.55f, 0.25f});
-        r.disc(W(sx * (bv::kHalfW + railW * 0.5f), cushionY + 0.033f,
-                 kTableZ + i * bv::kHalfL / 4.0f),
-               0.018f, 0.005f, {0.97f, 0.95f, 0.88f});
+               0.018f, 0.005f, {0.97f, 0.95f, 0.88f}, inlayMat);
       }
     }
     for (int i = -1; i <= 1; i++)
       for (float sz : {-1.0f, 1.0f}) {
-        r.disc(W(i * bv::kHalfW / 2.0f, cushionY + 0.031f,
+        r.torus(W(i * bv::kHalfW / 2.0f, cushionY + 0.030f,
+                  kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
+                0.028f, 0.35f, {0.85f, 0.65f, 0.28f}, brassMat);
+        r.disc(W(i * bv::kHalfW / 2.0f, cushionY + 0.032f,
                  kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
-               0.026f, 0.004f, {0.72f, 0.55f, 0.25f});
-        r.disc(W(i * bv::kHalfW / 2.0f, cushionY + 0.033f,
-                 kTableZ + sz * (bv::kHalfL + railW * 0.5f)),
-               0.018f, 0.005f, {0.97f, 0.95f, 0.88f});
+               0.018f, 0.005f, {0.97f, 0.95f, 0.88f}, inlayMat);
       }
-    // Linha de saida e marca central
+    // Linha de saida e marcas, pintadas no feltro (fosco).
+    Material paintMat = matMatte(0.85f);
+    paintMat.noise = 0.12f; paintMat.noiseScale = 320.0f;
     r.box(W(0, kTableY + 0.006f, kTableZ - bv::kHalfL * 0.5f),
-          {bv::kHalfW * 2, 0.003f, 0.012f}, {0.92f, 0.94f, 0.95f});
-    r.disc(W(0, kTableY + 0.006f, kTableZ), 0.02f, 0.004f, {0.92f, 0.94f, 0.95f});
+          {bv::kHalfW * 2, 0.003f, 0.012f}, {0.92f, 0.94f, 0.95f}, paintMat);
+    r.disc(W(0, kTableY + 0.006f, kTableZ), 0.02f, 0.004f,
+           {0.92f, 0.94f, 0.95f}, paintMat);
     r.disc(W(0, kTableY + 0.006f, kTableZ + bv::kHalfL * 0.5f), 0.02f, 0.004f,
-           {0.92f, 0.94f, 0.95f});
-    // Cacapas
+           {0.92f, 0.94f, 0.95f}, paintMat);
+    // Cacapas: aro toroidal de latao, garganta de couro afunilada e
+    // rede trancada (aneis + fios) sob a boca.
     if (game.match.table.hasPockets()) {
       const float px[6] = {-bv::kHalfW, bv::kHalfW, -bv::kHalfW,
                            bv::kHalfW, -bv::kHalfW, bv::kHalfW};
       const float pz[6] = {-bv::kHalfL, -bv::kHalfL, 0, 0, bv::kHalfL, bv::kHalfL};
+      Material leather;
+      leather.roughness = 0.72f; leather.specular = 0.18f;
+      leather.noise = 0.14f; leather.noiseScale = 240.0f;
+      leather.fresnel = 0.12f;
+      Material netMat = matMatte(0.95f);
+      netMat.noise = 0.10f;
       for (int i = 0; i < 6; i++) {
-        float pulse = 1.0f + game.pocketAnim * 0.25f;
-        r.cyl(W(px[i], kTableY + 0.012f, kTableZ + pz[i]),
-              {bv::kPocketR * 2.15f * pulse, 0.03f, bv::kPocketR * 2.15f * pulse},
-              {0.03f, 0.03f, 0.035f});
-        // Aro de latao, garganta escura e rede trancada sob a cacapa.
-        r.ring(W(px[i], kTableY + 0.028f, kTableZ + pz[i]),
-               bv::kPocketR * 2.35f * pulse, {0.85f, 0.65f, 0.28f});
-        r.ring(W(px[i], kTableY + 0.020f, kTableZ + pz[i]),
-               bv::kPocketR * 2.05f * pulse, {0.55f, 0.40f, 0.16f});
-        for (int lvl = 0; lvl < 4; lvl++) {
-          float ny = kTableY - 0.03f - lvl * 0.045f;
-          float nd = bv::kPocketR * (1.9f - lvl * 0.28f);
-          r.ring(W(px[i], ny, kTableZ + pz[i]), nd, {0.80f, 0.76f, 0.66f});
+        float pulse = 1.0f + game.pocketAnim * 0.18f;
+        // Recorte escuro no feltro + garganta de couro descendo.
+        r.disc(W(px[i], kTableY + 0.007f, kTableZ + pz[i]),
+               bv::kPocketR * 2.05f * pulse, 0.004f, {0.03f, 0.025f, 0.02f},
+               leather);
+        r.funnel(W(px[i], kTableY - 0.018f, kTableZ + pz[i]),
+                 bv::kPocketR * 2.20f * pulse, 0.10f, {0.10f, 0.06f, 0.04f},
+                 leather);
+        r.disc(W(px[i], kTableY - 0.055f, kTableZ + pz[i]),
+               bv::kPocketR * 1.15f, 0.004f, {0.02f, 0.02f, 0.025f},
+               matMatte(1.0f));
+        // Aro de latao polido e colar de couro sob ele.
+        r.torus(W(px[i], kTableY + 0.030f, kTableZ + pz[i]),
+                bv::kPocketR * 2.45f * pulse, 0.42f, {0.88f, 0.68f, 0.30f},
+                brassMat);
+        r.torus(W(px[i], kTableY + 0.012f, kTableZ + pz[i]),
+                bv::kPocketR * 2.30f * pulse, 0.55f, {0.16f, 0.09f, 0.05f},
+                leather);
+        // Rede: aneis que estreitam + fios convergindo.
+        for (int lvl = 0; lvl < 3; lvl++) {
+          float ny = kTableY - 0.055f - lvl * 0.05f;
+          float nd = bv::kPocketR * (1.85f - lvl * 0.34f);
+          r.torus(W(px[i], ny, kTableZ + pz[i]), nd, 0.30f,
+                  {0.80f, 0.76f, 0.66f}, netMat);
         }
         for (int strand = 0; strand < 8; strand++) {
           float a = strand * 0.785398f;
           float ca = std::cos(a), sa = std::sin(a);
-          r.beam(W(px[i] + ca * bv::kPocketR * 0.92f, kTableY - 0.02f,
-                   kTableZ + pz[i] + sa * bv::kPocketR * 0.92f),
-                 W(px[i] + ca * bv::kPocketR * 0.38f, kTableY - 0.19f,
-                   kTableZ + pz[i] + sa * bv::kPocketR * 0.38f),
-                 0.004f, {0.72f, 0.68f, 0.58f});
+          r.rod(W(px[i] + ca * bv::kPocketR * 0.90f, kTableY - 0.03f,
+                  kTableZ + pz[i] + sa * bv::kPocketR * 0.90f),
+                W(px[i] + ca * bv::kPocketR * 0.36f, kTableY - 0.185f,
+                  kTableZ + pz[i] + sa * bv::kPocketR * 0.36f),
+                0.0022f, {0.74f, 0.70f, 0.60f}, netMat);
         }
       }
     }
   }
 
   void drawBalls(Renderer& r) {
-    float flip = game.isGuest() ? 3.14159f : 0.0f;
+    // Acabamento das bolas equipado na loja muda o material de verdade:
+    // classica resina polida, perola acetinada, neon emissiva, ouro metal.
+    int finish = game.prog.equippedVariant(bv::kCatBalls);
+    Material shadowMat = matMatte(1.0f);
+    shadowMat.specular = 0.0f; shadowMat.fresnel = 0.0f; shadowMat.noise = 0.0f;
     for (size_t i = 0; i < game.match.table.balls.size() && i < 16; i++) {
       auto& b = game.match.table.balls[i];
       if (!game.renderActive[i]) continue;
       Vec3 pos = physToWorld(game.renderX[i], game.renderZ[i], kTableY + bv::kBallR);
-      // Sombra translucida + reflexo da bola no feltro encerado
-      r.alphaDisc(physToWorld(game.renderX[i] + 0.012f, game.renderZ[i] + 0.012f,
-                              kTableY + 0.007f),
-                  bv::kBallR * 2.2f, 0.003f, {0.01f, 0.04f, 0.03f}, 0.45f, false);
+      bv::RGB c = bv::ballFinishColor(
+          bv::ballColor(b.number, game.match.table.mode), finish);
+      Color col{c.r, c.g, c.b};
+      bv::RGB wc = bv::ballFinishColor({0.96f, 0.95f, 0.92f}, finish);
+      Material ballMat = matResin();
+      if (finish == 1) {  // perola
+        ballMat.roughness = 0.20f; ballMat.specular = 0.55f;
+        ballMat.fresnel = 0.50f;
+        ballMat.emissive = {0.030f, 0.026f, 0.030f};
+      } else if (finish == 2) {  // neon
+        ballMat.roughness = 0.28f; ballMat.specular = 0.45f;
+        ballMat.emissive = {col.r * 0.30f, col.g * 0.30f, col.b * 0.30f};
+      } else if (finish == 3) {  // ouro
+        ballMat = matMetal(0.26f);
+      }
+      // Oclusao de contato: sombra em camadas deslocada para longe do
+      // centro da luminaria (luz vem de cima do meio da mesa), nucleo
+      // escuro pequeno + penumbra maior. Sem shadow map.
+      float shx = game.renderX[i], shz = game.renderZ[i];
+      float shLen = std::hypot(shx, shz);
+      float shOff = 0.010f + std::min(0.016f, shLen * 0.012f);
+      if (shLen > 0.05f) { shx += shx / shLen * shOff; shz += shz / shLen * shOff; }
+      r.alphaDisc(physToWorld(shx, shz, kTableY + 0.0065f),
+                  bv::kBallR * 2.9f, 0.002f, {0.01f, 0.035f, 0.025f}, 0.20f,
+                  false, shadowMat);
+      r.alphaDisc(physToWorld(shx, shz, kTableY + 0.0075f),
+                  bv::kBallR * 2.25f, 0.002f, {0.01f, 0.03f, 0.02f}, 0.34f,
+                  false, shadowMat);
+      r.alphaDisc(physToWorld(game.renderX[i], game.renderZ[i],
+                              kTableY + 0.0085f),
+                  bv::kBallR * 1.55f, 0.002f, {0.0f, 0.02f, 0.015f}, 0.42f,
+                  false, shadowMat);
+      // Reflexo da bola no feltro encerado: mancha colorida alongada
+      // na direcao do olho (reflexao especular do plano do feltro).
+      {
+        Vec3 eyeT = tableSpacePoint(eyePos);
+        float ex = eyeT.x - pos.x, ez = eyeT.z - (kTableZ + game.renderZ[i]);
+        float el = std::hypot(ex, ez);
+        if (el > 0.05f) {
+          float rotY = std::atan2(ex / el, ez / el);
+          Material reflMat = matEmissive({col.r * 0.10f, col.g * 0.10f,
+                                          col.b * 0.10f}, 0.25f);
+          reflMat.specular = 0.0f; reflMat.fresnel = 0.0f;
+          r.alphaEllipsoidRot(
+              physToWorld(game.renderX[i] + ex / el * 0.016f,
+                          game.renderZ[i] + ez / el * 0.016f,
+                          kTableY + 0.0095f),
+              {bv::kBallR * 1.5f, 0.004f, bv::kBallR * 2.6f}, rotY, col,
+              0.15f, true, reflMat);
+        }
+      }
       // Rastro na bola rapida
       if (b.speed() > 0.7f) {
         float sp = b.speed();
         Vec3 tail = physToWorld(game.renderX[i] - b.vx / sp * 0.14f,
                                 game.renderZ[i] - b.vz / sp * 0.14f,
                                 kTableY + bv::kBallR);
+        Material trailMat = matEmissive({0.16f, 0.16f, 0.16f}, 1.0f);
+        trailMat.specular = 0.0f;
         r.alphaBeam(pos, tail, bv::kBallR * 0.9f, {0.95f, 0.95f, 0.95f},
-                    std::min(0.28f, sp * 0.08f));
+                    std::min(0.22f, sp * 0.06f), true, trailMat);
       }
-      // Acabamento das bolas equipado na loja (classicas/perola/neon/ouro).
-      int finish = game.prog.equippedVariant(bv::kCatBalls);
-      bv::RGB c = bv::ballFinishColor(
-          bv::ballColor(b.number, game.match.table.mode), finish);
-      Color col{c.r, c.g, c.b};
-      bv::RGB wc = bv::ballFinishColor({0.96f, 0.95f, 0.92f}, finish);
+      // Esfera suave com especular real da luminaria (sem esfera branca
+      // falsa de brilho). A bola ROLA de verdade: faixa da listrada,
+      // calotas do numero e ponto da branca giram com o quaternion da
+      // fisica (guest: giro de 180 graus da mesa virada aplicado).
+      float qw = b.qw, qx = b.qx, qy = b.qy, qz = b.qz;
+      if (game.isGuest()) { qw = -b.qy; qx = b.qz; qy = b.qw; qz = -b.qx; }
+      Vec3 capDir = quatRotate(qw, qx, qy, qz, {0, 1, 0});
+      Vec3 capRight = quatRotate(qw, qx, qy, qz, {1, 0, 0});
+      Vec3 capDown = quatRotate(qw, qx, qy, qz, {0, 0, 1});
       if (bv::isStripe(b.number) && game.match.table.mode != bv::kCarom) {
-        r.sphere(pos, bv::kBallR * 2, {wc.r, wc.g, wc.b});
-        r.cyl(pos, {bv::kBallR * 2.02f, bv::kBallR * 1.05f, bv::kBallR * 2.02f}, col);
+        r.sphereQuat(pos, bv::kBallR * 2, {wc.r, wc.g, wc.b}, ballMat,
+                     qw, qx, qy, qz);
+        r.sphereBandQuat(pos, bv::kBallR * 2.008f, col, ballMat,
+                         qw, qx, qy, qz);
       } else {
-        r.sphere(pos, bv::kBallR * 2, col);
+        r.sphereQuat(pos, bv::kBallR * 2, col, ballMat, qw, qx, qy, qz);
       }
       if (b.number > 0 && game.match.table.mode != bv::kCarom) {
-        r.disc(Vec3{pos.x, pos.y + bv::kBallR * 0.92f, pos.z}, bv::kBallR * 1.05f,
-               0.004f, {0.97f, 0.96f, 0.93f});
-        r.textFlat(std::to_string(b.number),
-                   Vec3{pos.x, pos.y + bv::kBallR * 0.95f, pos.z},
-                   bv::kBallR * 0.85f, {0.08f, 0.08f, 0.10f}, flip);
+        // Calotas brancas nos dois polos (como bola real) + numero
+        // colado em cada calota, girando junto; o de tras some atras
+        // da esfera pelo teste de profundidade.
+        Material capMat = ballMat;
+        capMat.emissive = {0, 0, 0};
+        if (finish == 3) capMat = matResin();
+        r.sphereCapQuat(pos, bv::kBallR * 2.012f, {0.97f, 0.96f, 0.93f},
+                        capMat, qw, qx, qy, qz);
+        r.sphereCapQuat(pos, bv::kBallR * 2.012f, {0.97f, 0.96f, 0.93f},
+                        capMat, -qx, qw, qz, -qy);
+        std::string num = std::to_string(b.number);
+        r.textBasis(num, pos + capDir * (bv::kBallR * 1.012f),
+                    bv::kBallR * 0.68f, {0.08f, 0.08f, 0.10f},
+                    capRight, capDown);
+        r.textBasis(num, pos - capDir * (bv::kBallR * 1.012f),
+                    bv::kBallR * 0.68f, {0.08f, 0.08f, 0.10f},
+                    capRight, capDown * -1.0f);
       }
-      // Reflexo colorido no feltro + brilho especular (resina/marfim) e
-      // micro imperfeicao de acabamento; bloom leve na branca.
-      r.alphaDisc(physToWorld(game.renderX[i], game.renderZ[i] - 0.010f,
-                              kTableY + 0.0085f),
-                  bv::kBallR * 1.7f, 0.002f, col, 0.16f);
-      r.sphere(Vec3{pos.x - bv::kBallR * 0.38f, pos.y + bv::kBallR * 0.62f,
-                    pos.z - bv::kBallR * 0.30f},
-               bv::kBallR * 0.34f, {1.0f, 1.0f, 1.0f});
-      r.sphere(Vec3{pos.x + bv::kBallR * 0.55f, pos.y + bv::kBallR * 0.25f,
-                    pos.z + bv::kBallR * 0.45f},
-               bv::kBallR * 0.16f,
-               {col.r * 0.75f, col.g * 0.75f, col.b * 0.75f});
-      if (b.id == 0)
-        r.alphaSphere(pos, {bv::kBallR * 3.0f, bv::kBallR * 3.0f,
-                            bv::kBallR * 3.0f},
-                      {1.0f, 0.95f, 0.85f}, 0.13f);
-      if (b.id == 0)  // ponto de mira na branca
-        r.disc(Vec3{pos.x, pos.y + bv::kBallR * 0.95f, pos.z}, 0.008f, 0.003f,
-               {0.85f, 0.15f, 0.15f});
+      if (b.id == 0) {  // halo leve + pontos de treino rolando na branca
+        Material haloMat = matEmissive({0.20f, 0.17f, 0.12f}, 1.0f);
+        haloMat.specular = 0.0f; haloMat.fresnel = 0.0f;
+        r.alphaSphere(pos, {bv::kBallR * 2.9f, bv::kBallR * 2.9f,
+                            bv::kBallR * 2.9f},
+                      {1.0f, 0.95f, 0.85f}, 0.10f, true, haloMat);
+        r.ellipsoidQuat(pos + capDir * (bv::kBallR * 0.97f),
+                        {0.009f, 0.004f, 0.009f}, {0.85f, 0.15f, 0.15f},
+                        matResin(), qw, qx, qy, qz);
+        r.ellipsoidQuat(pos - capDir * (bv::kBallR * 0.97f),
+                        {0.009f, 0.004f, 0.009f}, {0.85f, 0.15f, 0.15f},
+                        matResin(), qw, qx, qy, qz);
+      }
     }
   }
 
   void drawAim(Renderer& r) {
     auto& cue = game.match.table.cue();
     float dx = game.aimDx, dz = game.aimDz;
-    // Linha guia tracejada
-    for (int i = 1; i <= 14; i++) {
-      float t = i * 0.09f;
-      float x = cue.x + dx * t, z = cue.z + dz * t;
-      if (std::fabs(x) > bv::kHalfW || std::fabs(z) > bv::kHalfL) break;
-      float fade = 1.0f - i / 16.0f;
-      r.disc(physToWorld(x, z, kTableY + 0.010f), 0.016f, 0.004f,
-             {0.95f * fade + 0.2f, 0.85f * fade + 0.15f, 0.30f});
+    // Mira fisica (bv::aimPreview): a guia para no contato de verdade,
+    // com bola fantasma, saida da bola alvo e desvio tangencial da
+    // branca. Discos emissivos com contorno escuro translucido por
+    // baixo: legivel sobre qualquer feltro e sobre o passthrough (AR).
+    bv::AimPreview aim = bv::aimPreview(game.match.table, dx, dz);
+    auto aimDisc = [&](float x, float z, float diameter, Color col,
+                       float lift) {
+      Material glow = matEmissive({col.r * 0.35f, col.g * 0.35f,
+                                   col.b * 0.35f}, 0.6f);
+      r.alphaDisc(physToWorld(x, z, kTableY + 0.008f + lift),
+                  diameter * 1.55f, 0.003f, {0.02f, 0.03f, 0.03f}, 0.38f,
+                  false, glow);
+      r.disc(physToWorld(x, z, kTableY + 0.010f + lift), diameter, 0.004f,
+             col, glow);
+    };
+    // Tracejado de (x0,z0) por len metros na direcao (ux,uz), com fade
+    // suave ate o fim (nunca some de vez).
+    auto dashed = [&](float x0, float z0, float ux, float uz, float len,
+                      Color col, float diameter, float lift) {
+      for (float t = 0.055f; t < len - 0.015f; t += 0.075f) {
+        float fade = 1.0f - 0.45f * (len > 0 ? t / len : 0.0f);
+        aimDisc(x0 + ux * t, z0 + uz * t, diameter,
+                {col.r * fade + 0.12f, col.g * fade + 0.12f,
+                 col.b * fade + 0.12f},
+                lift);
+      }
+    };
+    // Comprimento maximo de um ramo sem atravessar a tabela.
+    auto clampLen = [&](float x, float z, float ux, float uz, float len) {
+      const float bx = bv::kHalfW - bv::kBallR;
+      const float bz = bv::kHalfL - bv::kBallR;
+      if (ux > 1e-6f) len = std::min(len, (bx - x) / ux);
+      if (ux < -1e-6f) len = std::min(len, (-bx - x) / ux);
+      if (uz > 1e-6f) len = std::min(len, (bz - z) / uz);
+      if (uz < -1e-6f) len = std::min(len, (-bz - z) / uz);
+      return std::max(0.0f, len);
+    };
+    if (aim.valid) {
+      // Guia principal: da branca ate o fantasma (ou ate a tabela).
+      dashed(cue.x, cue.z, dx, dz, aim.distance, {0.98f, 0.86f, 0.32f},
+             0.016f, 0.0f);
+      if (aim.hitsBall) {
+        // Bola fantasma no contato: esfera translucida + anel no feltro
+        // do tamanho da pegada da bola.
+        Material ghostMat = matEmissive({0.22f, 0.20f, 0.15f}, 1.0f);
+        ghostMat.specular = 0.0f; ghostMat.fresnel = 0.0f;
+        r.alphaSphere(physToWorld(aim.ghostX, aim.ghostZ,
+                                  kTableY + bv::kBallR),
+                      {bv::kBallR * 2, bv::kBallR * 2, bv::kBallR * 2},
+                      {1.0f, 0.96f, 0.86f}, 0.20f, true, ghostMat);
+        Color ringCol{0.98f, 0.90f, 0.55f};
+        r.ring(physToWorld(aim.ghostX, aim.ghostZ, kTableY + 0.011f),
+               bv::kBallR * 2.15f, ringCol,
+               matEmissive({ringCol.r * 0.35f, ringCol.g * 0.35f,
+                            ringCol.b * 0.35f}, 0.6f));
+        aimDisc(aim.ghostX, aim.ghostZ, 0.012f, ringCol, 0.002f);
+        // Saida da bola alvo na cor dela (clareada p/ a preta e as
+        // escuras lerem em qualquer feltro), a partir do centro dela.
+        const bv::Ball* target = nullptr;
+        for (auto& b : game.match.table.balls)
+          if (b.id != 0 && b.active && b.number == aim.targetNumber)
+            target = &b;
+        if (target) {
+          bv::RGB tc = bv::ballColor(target->number,
+                                     game.match.table.mode);
+          Color outCol{tc.r * 0.62f + 0.38f, tc.g * 0.62f + 0.38f,
+                       tc.b * 0.62f + 0.38f};
+          float len = clampLen(target->x, target->z, aim.targetDirX,
+                               aim.targetDirZ, 0.36f);
+          dashed(target->x, target->z, aim.targetDirX, aim.targetDirZ,
+                 len, outCol, 0.015f, 0.001f);
+        }
+        // Desvio tangencial da branca (regra dos 90 graus): linha
+        // tenue ciano-branca, mais longa quanto mais cortado o golpe;
+        // some no impacto frontal, quando a branca para.
+        if (aim.tangentScale > 0.08f) {
+          float len = clampLen(aim.ghostX, aim.ghostZ, aim.cueDirX,
+                               aim.cueDirZ,
+                               0.10f + 0.20f * aim.tangentScale);
+          dashed(aim.ghostX, aim.ghostZ, aim.cueDirX, aim.cueDirZ, len,
+                 {0.55f, 0.85f, 0.95f}, 0.011f, 0.001f);
+        }
+      } else {
+        // Sem bola no caminho: anel pequeno onde a branca encosta na
+        // tabela, fechando a guia.
+        Color endCol{0.98f, 0.86f, 0.32f};
+        r.ring(physToWorld(aim.ghostX, aim.ghostZ, kTableY + 0.011f),
+               bv::kBallR * 1.7f, endCol,
+               matEmissive({endCol.r * 0.35f, endCol.g * 0.35f,
+                            endCol.b * 0.35f}, 0.6f));
+      }
     }
-    // Taco atras da branca, recua com a forca
+    // Taco atras da branca, recua com a forca. Peca torneada afunilada:
+    // ponteira de giz, virola de marfim, haste de bordo envernizada com
+    // veio, juncao de latao, cabo no material equipado com empunhadura
+    // de couro, aneis e soleira.
     float pull = 0.05f + game.power * 0.30f;
     Vec3 tip = physToWorld(cue.x - dx * (bv::kBallR + pull),
                            cue.z - dz * (bv::kBallR + pull), kTableY + bv::kBallR + 0.015f);
     Vec3 butt = physToWorld(cue.x - dx * (bv::kBallR + pull + 1.45f),
                             cue.z - dz * (bv::kBallR + pull + 1.45f),
                             kTableY + bv::kBallR + 0.16f);
-    bv::RGB mc = bv::kCueMaterials[game.prog.equipped].color;
-    Color cueCol{mc.r, mc.g, mc.b};
-    Vec3 mid = tip + (butt - tip) * 0.45f;
-    // Sombra do taco no feltro
-    r.alphaBeam(Vec3{tip.x + 0.02f, kTableY + 0.009f + yOffset, tip.z + 0.02f},
-                Vec3{butt.x + 0.02f, kTableY + 0.009f + yOffset, butt.z + 0.02f},
-                0.020f, {0.01f, 0.04f, 0.03f}, 0.35f, false);
-    r.beam(tip, mid, 0.016f, {0.88f, 0.76f, 0.55f});          // ponta clara
-    r.beam(mid, butt, 0.026f, cueCol);                        // cabo no material
-    for (int k = 1; k <= 3; k++) {  // aneis de acabamento do cabo
-      Vec3 rp = mid + (butt - mid) * (k * 0.22f);
-      r.sphere(rp, 0.030f, {0.85f, 0.68f, 0.30f});
-    }
+    Vec3 dir = normalize(butt - tip);
+    auto along = [&](float t) { return tip + dir * t; };
+    const float cueLen = 1.45f;
+    Vec3 joint = along(cueLen * 0.50f);
+    // Sombra coerente do taco no feltro: nucleo + penumbra, deslocada
+    // para longe do centro da luminaria.
     {
-      const bv::ShopItem* chalk = game.prog.equippedItem(bv::kCatChalk);
-      Color tipCol = chalk ? Color{chalk->color.r, chalk->color.g, chalk->color.b}
-                           : Color{0.25f, 0.45f, 0.85f};
-      r.sphere(tip, 0.020f, tipCol);  // ponteira na cor do giz equipado
+      Material shadowMat = matMatte(1.0f);
+      shadowMat.specular = 0.0f; shadowMat.fresnel = 0.0f;
+      shadowMat.noise = 0.0f;
+      float ox = cue.x * 0.03f, oz = cue.z * 0.03f;
+      Vec3 sTip{tip.x + ox, kTableY + 0.009f + yOffset, tip.z + oz};
+      Vec3 sButt{butt.x + ox, kTableY + 0.009f + yOffset, butt.z + oz};
+      r.alphaBeam(sTip, sButt, 0.034f, {0.01f, 0.035f, 0.025f}, 0.16f,
+                  false, shadowMat);
+      r.alphaBeam(sTip, sButt, 0.020f, {0.01f, 0.03f, 0.02f}, 0.30f,
+                  false, shadowMat);
     }
+    const bv::ShopItem* chalk = game.prog.equippedItem(bv::kCatChalk);
+    Color tipCol = chalk ? Color{chalk->color.r, chalk->color.g, chalk->color.b}
+                         : Color{0.25f, 0.45f, 0.85f};
+    Material shaftMat = matWoodVarnish();
+    shaftMat.roughness = 0.28f;
+    r.cueShaft(along(0.030f), joint, 0.034f, {0.88f, 0.76f, 0.55f}, shaftMat);
+    // Virola de marfim e ponteira de giz poroso na cor equipada.
+    Material ivoryMat = matResin();
+    ivoryMat.roughness = 0.22f;
+    r.rod(along(0.010f), along(0.034f), 0.0062f, {0.96f, 0.94f, 0.88f},
+          ivoryMat);
+    r.rod(tip, along(0.012f), 0.0060f, tipCol, matChalk());
+    // Cabo no material da loja: madeira com veio, metal de verdade nos
+    // tiers metalicos, diamante com brilho emissivo leve.
+    int tier = game.prog.equipped;
+    bv::RGB mc = bv::kCueMaterials[tier].color;
+    Color cueCol{mc.r, mc.g, mc.b};
+    Material buttMat;
+    if (tier == 0) {  // plastico
+      buttMat.roughness = 0.38f; buttMat.specular = 0.45f;
+      buttMat.noise = 0.03f; buttMat.fresnel = 0.25f;
+    } else if (tier == 1) {  // madeira
+      buttMat = matWoodVarnish();
+    } else if (tier == 6) {  // diamante
+      buttMat.roughness = 0.14f; buttMat.specular = 0.75f;
+      buttMat.noise = 0.01f; buttMat.fresnel = 0.55f;
+      buttMat.emissive = {0.05f, 0.10f, 0.13f};
+    } else {  // bronze/prata/ouro/platina/titanio
+      buttMat = matMetal(tier == 7 ? 0.38f : 0.26f);
+    }
+    r.cueButt(joint, butt, 0.036f, cueCol, buttMat);
+    // Empunhadura de couro escuro com aneis de latao nas bordas.
+    Material gripMat;
+    gripMat.roughness = 0.78f; gripMat.specular = 0.14f;
+    gripMat.noise = 0.16f; gripMat.noiseScale = 300.0f;
+    gripMat.fresnel = 0.10f;
+    r.rod(along(cueLen * 0.68f), along(cueLen * 0.90f), 0.0168f,
+          {0.13f, 0.09f, 0.07f}, gripMat);
+    Material brassMat = matMetal(0.28f);
+    for (float t : {0.50f, 0.68f, 0.90f})
+      r.rod(along(cueLen * t - 0.008f), along(cueLen * t + 0.008f),
+            t == 0.50f ? 0.0124f : 0.0172f, {0.88f, 0.68f, 0.30f}, brassMat);
+    // Soleira (bumper) de borracha no fim do cabo.
+    r.rod(along(cueLen - 0.020f), butt, 0.0148f, {0.08f, 0.08f, 0.09f},
+          matMatte(0.92f));
     // Barra de forca e efeito
     Vec3 base = physToWorld(cue.x, cue.z, kTableY + 0.16f);
-    r.box(base, {0.34f, 0.028f, 0.012f}, {0.10f, 0.11f, 0.14f});
+    r.box(base, {0.34f, 0.028f, 0.012f}, {0.10f, 0.11f, 0.14f},
+          matMatte(0.6f));
     if (game.power > 0.01f) {
       Color pc{0.25f + game.power * 0.75f, 0.85f - game.power * 0.55f, 0.25f};
       Vec3 fill = base;
       fill.x += (game.isGuest() ? 1 : -1) * (0.17f - 0.17f * game.power);
-      r.box(fill, {0.34f * game.power, 0.020f, 0.014f}, pc);
+      r.box(fill, {0.34f * game.power, 0.020f, 0.014f}, pc,
+            matEmissive({pc.r * 0.35f, pc.g * 0.35f, pc.b * 0.35f}, 0.6f));
     }
     if (std::fabs(game.spin) > 0.05f) {
       std::string s = game.spin < 0 ? "EFEITO ESQ" : "EFEITO DIR";
@@ -1316,12 +1666,16 @@ struct App {
     for (auto& ring : game.rings) {
       float t = ring.age / 0.4f;
       float d = 0.06f + t * 0.30f * std::min(1.6f, ring.strength);
-      r.ring(physToWorld(ring.x, ring.z, kTableY + 0.012f), d,
-             {0.98f, 0.88f - t * 0.4f, 0.45f});
+      Color rc{0.98f, 0.88f - t * 0.4f, 0.45f};
+      r.ring(physToWorld(ring.x, ring.z, kTableY + 0.012f), d, rc,
+             matEmissive({rc.r * 0.35f, rc.g * 0.35f, rc.b * 0.35f}, 0.6f));
     }
     for (auto& p : game.particles) {
       Vec3 pos = physToWorld(p.x, p.z, p.y);
-      r.box(pos, {p.size, p.size, p.size}, p.color, p.life * 7.0f);
+      r.box(pos, {p.size, p.size, p.size}, p.color,
+            matEmissive({p.color.r * 0.30f, p.color.g * 0.30f,
+                         p.color.b * 0.30f}, 0.7f),
+            p.life * 7.0f);
     }
   }
 
@@ -1377,7 +1731,7 @@ struct App {
       fitText(r, "AGUARDANDO O OUTRO QUEST   IP " + game.localIp,
               W(0, 1.875f, kMenuZ), 1.80f, 0.045f, {0.98f, 0.85f, 0.15f});
     } else if (game.screen == kPlay) {
-      fitText(r, "ANALOGICO GIRA/ZOOM   CLIQUE VISTA ORIGINAL   B MENU",
+      fitText(r, "ANALOGICO GIRA/ZOOM   A/X REALIDADE AUMENTADA   B MENU",
               W(0, 1.875f, kMenuZ), 1.80f, 0.042f, {0.55f, 0.62f, 0.72f});
     }
   }
@@ -1391,7 +1745,7 @@ struct App {
       bool hover = hoverButton == (int)i;
       bool disabled = items[i].action == 7 && !passthroughAvailable;
       bool selected = items[i].action == 8 || items[i].action == 9 ||
-                      (items[i].action == 7 && mixedReality);
+                      (items[i].action == 7 && augmentedReality);
       if (hover && !disabled)
         r.box(W(0, items[i].y, kMenuZ - 0.012f),
               {kMenuW + 0.07f, kMenuH + 0.028f, 0.02f}, {0.98f, 0.85f, 0.15f});
@@ -1427,16 +1781,18 @@ struct App {
         "FORA DA TACADA, ESQ/DIR: GIRA A MESA",
         "ANALOGICO CIMA/BAIXO: ZOOM",
         "CLIQUE NO ANALOGICO: VISTA ORIGINAL",
-        "GRIP OU A/X: REINICIA A PARTIDA",
-        "B/Y: VOLTA AO MENU",
+        "GRIP: REINICIA A PARTIDA",
+        "A/X: REALIDADE AUMENTADA LIGA/DESLIGA",
+        "B/Y: VOLTA AO MENU (PARTIDA FICA)",
         "2 JOGADORES: MESMA REDE WI-FI",
         "SOM SINTETIZADO: TACADA, BOLAS, CACAPA",
+        "REALIDADE AUMENTADA: MESA NO SEU AMBIENTE",
         "MODELOS 3D CC0: MINT.GG (CREDITS.MD)",
     };
-    for (int i = 0; i < 13; i++)
-      fitText(r, lines[i], W(0, 1.68f - i * 0.115f, kMenuZ), 1.80f, 0.055f,
+    for (int i = 0; i < 15; i++)
+      fitText(r, lines[i], W(0, 1.70f - i * 0.100f, kMenuZ), 1.80f, 0.055f,
               {0.88f, 0.92f, 0.97f});
-    r.text("GATILHO OU B/Y: VOLTAR", W(0, 0.34f, kMenuZ), 0.052f,
+    r.text("GATILHO OU B/Y: VOLTAR", W(0, 0.30f, kMenuZ), 0.052f,
            {0.98f, 0.85f, 0.15f});
   }
 
@@ -1474,27 +1830,47 @@ struct App {
                      : hoverShopItem == (int)i ? Color{0.18f, 0.26f, 0.38f}
                                                : Color{0.10f, 0.14f, 0.20f};
       r.box(W(0, y, kMenuZ), {1.90f, 0.125f, 0.035f}, rowCol);
-      // Amostra visual do item
+      // Amostra visual do item, com o material de verdade e luz ligada
+      // so nela (o painel em volta segue sem iluminacao, legivel no AR).
       Color c1{it.color.r, it.color.g, it.color.b};
       Color c2{it.color2.r, it.color2.g, it.color2.b};
+      r.setLit(true);
       if (it.category == bv::kCatCue) {
-        r.beam(W(-0.88f, y, kMenuZ + 0.04f), W(-0.58f, y, kMenuZ + 0.04f),
-               0.024f, c1);
+        Material cueMat = it.variant == 1 ? matWoodVarnish()
+                          : it.variant == 0 ? matMatte(0.38f)
+                          : it.variant == 6 ? matEmissive({0.05f, 0.10f, 0.13f}, 0.14f)
+                                            : matMetal(0.28f);
+        r.cueShaft(W(-0.88f, y, kMenuZ + 0.04f), W(-0.73f, y, kMenuZ + 0.04f),
+                   0.030f, {0.88f, 0.76f, 0.55f}, matWoodVarnish());
+        r.cueButt(W(-0.73f, y, kMenuZ + 0.04f), W(-0.58f, y, kMenuZ + 0.04f),
+                  0.032f, c1, cueMat);
       } else if (it.category == bv::kCatChalk) {
-        r.box(W(-0.73f, y, kMenuZ + 0.04f), {0.09f, 0.07f, 0.03f}, c1);
-        r.box(W(-0.73f, y + 0.04f, kMenuZ + 0.04f), {0.07f, 0.015f, 0.03f}, c2);
+        r.box(W(-0.73f, y, kMenuZ + 0.04f), {0.09f, 0.07f, 0.03f}, c1,
+              matChalk());
+        r.box(W(-0.73f, y + 0.04f, kMenuZ + 0.04f), {0.07f, 0.015f, 0.03f}, c2,
+              matChalk());
       } else if (it.category == bv::kCatFelt) {
-        r.box(W(-0.73f, y, kMenuZ + 0.04f), {0.26f, 0.09f, 0.03f}, c2);
-        r.box(W(-0.73f, y, kMenuZ + 0.055f), {0.20f, 0.06f, 0.03f}, c1);
+        r.box(W(-0.73f, y, kMenuZ + 0.04f), {0.26f, 0.09f, 0.03f}, c2,
+              matWoodVarnish());
+        r.box(W(-0.73f, y, kMenuZ + 0.055f), {0.20f, 0.06f, 0.03f}, c1,
+              matFelt());
       } else if (it.category == bv::kCatBalls) {
-        r.sphere(W(-0.80f, y, kMenuZ + 0.05f), 0.085f, c1);
-        r.sphere(W(-0.66f, y, kMenuZ + 0.05f), 0.085f, c2);
+        Material ballMat = it.variant == 3 ? matMetal(0.26f) : matResin();
+        if (it.variant == 2)
+          ballMat.emissive = {c1.r * 0.30f, c1.g * 0.30f, c1.b * 0.30f};
+        r.sphere(W(-0.80f, y, kMenuZ + 0.05f), 0.085f, c1, ballMat);
+        r.sphere(W(-0.66f, y, kMenuZ + 0.05f), 0.085f, c2, ballMat);
       } else {  // efeitos: tres faixas de particulas
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < 3; k++) {
+          Color pc = k % 2 ? c2 : c1;
           r.box(W(-0.84f + k * 0.11f, y + (k % 2 ? 0.025f : -0.025f),
                   kMenuZ + 0.04f),
-                {0.045f, 0.045f, 0.03f}, k % 2 ? c2 : c1, k * 0.6f);
+                {0.045f, 0.045f, 0.03f}, pc,
+                matEmissive({pc.r * 0.30f, pc.g * 0.30f, pc.b * 0.30f}, 0.7f),
+                k * 0.6f);
+        }
       }
+      r.setLit(false);
       std::string state;
       if (confirming) state = "CLIQUE DE NOVO P/ CONFIRMAR";
       else if (equipped) state = "EQUIPADO";
@@ -1647,7 +2023,7 @@ struct XrApp {
   bool prevPrimary[2] = {false, false};
   bool prevSecondary[2] = {false, false};
   bool prevThumb[2] = {false, false};
-  // Passthrough (realidade mista)
+  // Passthrough (realidade aumentada)
   XrPassthroughFB passthrough = XR_NULL_HANDLE;
   XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
   PFN_xrCreatePassthroughFB createPassthrough = nullptr;
@@ -1802,7 +2178,7 @@ struct XrApp {
               "xrCreatePassthroughLayerFB"))
       return;
     app.passthroughAvailable = true;
-    LOGI("Passthrough disponivel (realidade mista)");
+    LOGI("Passthrough disponivel (realidade aumentada)");
   }
 
   bool createActions() {
@@ -2067,7 +2443,7 @@ struct XrApp {
     XrCompositionLayerPassthroughFB ptLayer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
     ptLayer.space = refSpace;
     ptLayer.layerHandle = passthroughLayer;
-    bool usePassthrough = app.mixedReality && app.passthroughAvailable;
+    bool usePassthrough = app.augmentedReality && app.passthroughAvailable;
     const XrCompositionLayerBaseHeader* layers[2] = {
         (const XrCompositionLayerBaseHeader*)&ptLayer,
         (const XrCompositionLayerBaseHeader*)&layer};
@@ -2110,6 +2486,9 @@ struct XrApp {
           Mat4 proj = projectionFromFov(views[eye].fov, 0.05f, 50.0f);
           Mat4 view = viewFromPose(views[eye].pose);
           app.baseViewProj = matMul(proj, view);
+          app.eyePos = {views[eye].pose.position.x,
+                        views[eye].pose.position.y,
+                        views[eye].pose.position.z};
           app.drawScene(hands);
 
           glBindFramebuffer(GL_FRAMEBUFFER, 0);

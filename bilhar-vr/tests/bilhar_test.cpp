@@ -416,6 +416,278 @@ int main() {
     fails += check(sawCushionImpact && m.table.ev.cushions >= 1,
                    "tabela: evento de impacto com forca + contagem da branca");
   }
+
+  // ---- Fisica realista: arrasto, efeito, tabela e colisao ----
+  {
+    // Arrasto: desaceleracao cresce com a velocidade (rolamento+quadratico)
+    fails += check(rollDecel(4.0f) > rollDecel(1.0f) &&
+                   rollDecel(1.0f) > rollDecel(0.1f) &&
+                   rollDecel(0.1f) > 0.30f,
+                   "fisica: arrasto cresce com a velocidade");
+    fails += check(cushionRestitution(0.2f) > cushionRestitution(3.5f) &&
+                   ballRestitution(0.2f) > ballRestitution(3.5f) &&
+                   ballRestitution(3.5f) > 0.85f,
+                   "fisica: restituicao cai na pancada forte");
+    // Bola lenta rola longe; bola rapida para em distancia finita e
+    // menor que o dobro da lenta (arrasto quadratico morde).
+    auto rollDistance = [](float speed) {
+      Table t; t.setup(kCarom);
+      t.balls[1].active = t.balls[2].active = false;
+      t.cue().x = -0.6f; t.cue().z = 0; t.cue().vx = speed; t.cue().vz = 0;
+      t.shotActive = true;
+      float dist = 0, px = t.cue().x, pz = t.cue().z;
+      for (int i = 0; i < 60 * 30; i++) {
+        bool done = t.step(1.0f / 60.0f);
+        dist += std::hypot(t.cue().x - px, t.cue().z - pz);
+        px = t.cue().x; pz = t.cue().z;
+        if (done) break;
+      }
+      return dist;
+    };
+    float dSlow = rollDistance(0.8f), dFast = rollDistance(3.2f);
+    fails += check(dSlow > 0.5f && dFast > dSlow && dFast < dSlow * 9.0f,
+                   "fisica: rolamento para e arrasto limita a tacada forte");
+    // Efeito persiste ate a tabela e empurra ao longo dela: spins
+    // opostos saem para lados opostos apos o quique.
+    auto cushionKick = [](float spin) {
+      Table t; t.setup(kCarom);
+      t.balls[1].active = t.balls[2].active = false;
+      t.cue().x = 0.45f; t.cue().z = 0;
+      t.cue().vx = 1.6f; t.cue().vz = 0.0f; t.cue().spin = spin;
+      t.shotActive = true;
+      for (int i = 0; i < 60 * 3; i++) {
+        t.step(1.0f / 60.0f);
+        if (t.cue().vx < 0) break;  // acabou de quicar
+      }
+      return t.cue().vz;
+    };
+    float kickPos = cushionKick(1.0f), kickNeg = cushionKick(-1.0f);
+    float kickNone = cushionKick(0.0f);
+    fails += check(std::fabs(kickNone) < 0.02f &&
+                   kickPos * kickNeg < 0 &&
+                   std::fabs(kickPos) > 0.05f,
+                   "fisica: efeito morde na tabela (lados opostos)");
+    // Perda tangencial: diagonal na tabela sai com menos velocidade
+    // ao longo dela do que entrou (atrito da borracha).
+    {
+      Table t; t.setup(kCarom);
+      t.balls[1].active = t.balls[2].active = false;
+      t.cue().x = 0.45f; t.cue().z = -0.6f;
+      t.cue().vx = 1.4f; t.cue().vz = 1.4f;
+      t.shotActive = true;
+      float vzAfter = 0;
+      for (int i = 0; i < 60 * 3; i++) {
+        t.step(1.0f / 60.0f);
+        if (t.cue().vx < 0) { vzAfter = t.cue().vz; break; }
+      }
+      fails += check(vzAfter > 0.8f && vzAfter < 1.32f,
+                     "fisica: tabela rouba velocidade tangencial");
+    }
+    // Colisao de frente: alvo sai quase com a velocidade da branca,
+    // branca segue um pouco (restituicao < 1) e o momento se conserva
+    // aproximadamente; efeito transfere um pouco para a bola alvo.
+    {
+      Table t; t.setup(kFree);
+      for (auto& b : t.balls) if (b.number > 1) b.active = false;
+      t.balls[1].x = 0; t.balls[1].z = 0.20f;
+      t.cue().x = 0; t.cue().z = -0.20f;
+      t.cue().vx = 0; t.cue().vz = 2.0f; t.cue().spin = 1.0f;
+      t.shotActive = true;
+      float cueVz = 0, objVz = 0, objSpin = 0;
+      for (int i = 0; i < 120; i++) {
+        t.step(1.0f / 240.0f);
+        if (t.balls[1].vz > 0.5f) {
+          cueVz = t.cue().vz; objVz = t.balls[1].vz;
+          objSpin = t.balls[1].spin;
+          break;
+        }
+      }
+      fails += check(objVz > 1.7f && objVz < 2.05f && cueVz > -0.05f &&
+                     cueVz < 0.25f &&
+                     std::fabs((cueVz + objVz) - 2.0f) < 0.12f,
+                     "fisica: colisao transfere momento com restituicao");
+      fails += check(objSpin > 0.02f,
+                     "fisica: efeito transfere leve p/ bola alvo");
+    }
+    // Efeito decai com o tempo mas nao some de uma vez.
+    {
+      Table t; t.setup(kCarom);
+      t.balls[1].active = t.balls[2].active = false;
+      t.cue().x = 0; t.cue().z = -1.0f;
+      t.shoot(0, 1, 0.45f, 1.0f);
+      for (int i = 0; i < 30; i++) t.step(1.0f / 60.0f);  // 0,5 s
+      float spinHalf = t.cue().spin;
+      for (int i = 0; i < 90; i++) t.step(1.0f / 60.0f);  // +1,5 s
+      fails += check(spinHalf > 0.4f && spinHalf < 0.95f &&
+                     t.cue().spin < spinHalf,
+                     "fisica: efeito decai gradualmente");
+    }
+  }
+  // ---- Camera: suavizacao igual em qualquer fps, sem tremor ----
+  {
+    using namespace orbitcam;
+    auto orbitAtFps = [](float fps) {
+      OrbitCam cam;
+      int frames = (int)(fps * 1.0f);
+      for (int i = 0; i < frames; i++) cam.update(1.0f, 1.0f / fps, false);
+      return cam;
+    };
+    OrbitCam a30 = orbitAtFps(30), a72 = orbitAtFps(72), a144 = orbitAtFps(144);
+    fails += check(std::fabs(a30.target - a144.target) < 0.03f &&
+                   std::fabs(a30.yaw - a144.yaw) < 0.03f &&
+                   std::fabs(a72.yaw - a144.yaw) < 0.02f,
+                   "camera: giro igual a 30/72/144 fps");
+    auto zoomAtFps = [](float fps) {
+      ZoomCam z;
+      int frames = (int)(fps * 0.8f);
+      for (int i = 0; i < frames; i++) z.update(1.0f, 1.0f / fps, false);
+      return z;
+    };
+    ZoomCam z30 = zoomAtFps(30), z120 = zoomAtFps(120);
+    fails += check(std::fabs(z30.target - z120.target) < 0.03f &&
+                   std::fabs(z30.value - z120.value) < 0.03f &&
+                   z120.value > 1.2f,
+                   "camera: zoom igual em qualquer fps");
+    // Tremor do analogico ao redor do centro nao gira a vista.
+    OrbitCam tremor;
+    for (int i = 0; i < 240; i++)
+      tremor.update(i % 2 ? 0.12f : -0.12f, 1.0f / 72.0f, false);
+    fails += check(std::fabs(tremor.target) < 0.001f &&
+                   std::fabs(tremor.yaw) < 0.001f,
+                   "camera: tremor na zona morta nao gira");
+    // Bloqueado (tacada): nem giro nem zoom se mexem; efeito e do jogo.
+    ZoomCam zb;
+    zb.value = zb.target = 1.3f;
+    for (int i = 0; i < 72; i++) zb.update(1.0f, 1.0f / 72.0f, true);
+    fails += check(zb.target == 1.3f && zb.value == 1.3f,
+                   "camera: zoom congela durante a tacada");
+    fails += check(std::fabs(damp(0.0f, 1.0f, 0.5f, 5.0f) -
+                            damp(damp(0.0f, 1.0f, 0.25f, 5.0f), 1.0f,
+                                 0.25f, 5.0f)) < 1e-6f,
+                   "camera: amortecimento exponencial exato");
+  }
+
+  // ---- Rolamento visual: numero/faixa giram com a bola ----
+  {
+    Ball b;  // polo do numero para cima
+    float ox, oy, oz; b.capDir(ox, oy, oz);
+    fails += check(std::fabs(oy - 1.0f) < 1e-6f, "rolamento: calota comeca no topo");
+    // Rolar meia volta para +z: calota vai para a frente (+z).
+    b.rollBy(0, kBallR * 3.14159265f * 0.5f);
+    b.capDir(ox, oy, oz);
+    fails += check(oz > 0.99f && std::fabs(oy) < 0.01f,
+                   "rolamento: meia volta p/ +z leva numero p/ frente");
+    // Mais meia volta: calota embaixo. Volta completa: topo de novo.
+    b.rollBy(0, kBallR * 3.14159265f * 0.5f);
+    b.capDir(ox, oy, oz);
+    fails += check(oy < -0.99f, "rolamento: volta inteira poe numero embaixo");
+    b.rollBy(0, kBallR * 3.14159265f);
+    b.capDir(ox, oy, oz);
+    fails += check(oy > 0.99f, "rolamento: duas voltas voltam ao topo");
+    // Rolar para +x inclina a calota para +x (eixo -z).
+    Ball c; c.rollBy(kBallR * 3.14159265f * 0.5f, 0);
+    c.capDir(ox, oy, oz);
+    fails += check(ox > 0.99f && std::fabs(oy) < 0.01f,
+                   "rolamento: meia volta p/ +x leva numero p/ lado");
+    // Quaternion continua unitario apos muitas tacadas simuladas.
+    Table t; t.setup(kFree);
+    t.shoot(0.3f, 1, 0.8f, 0.7f);
+    runUntilStop(t);
+    bool unit = true, moved = false;
+    for (auto& bb : t.balls) {
+      float n = bb.qw*bb.qw + bb.qx*bb.qx + bb.qy*bb.qy + bb.qz*bb.qz;
+      if (std::fabs(n - 1.0f) > 1e-4f) unit = false;
+      if (bb.roll > 0.5f) moved = true;
+    }
+    fails += check(unit && moved, "rolamento: quaternion unitario apos tacada com efeito");
+    // Setup: orientacoes variadas, numeros ainda legiveis (polo p/ cima).
+    Table s; s.setup(kPool8);
+    bool varied = false, readable = true;
+    for (size_t i = 1; i < s.balls.size(); i++) {
+      if (std::fabs(s.balls[i].qx - s.balls[1].qx) > 0.01f) varied = true;
+      s.balls[i].capDir(ox, oy, oz);
+      if (oy < 0.9f) readable = false;
+    }
+    fails += check(varied && readable, "rolamento: triangulo variado mas legivel");
+  }
+
+  // ---- Mira fisica (aimPreview): fantasma, alvo e tangente ----
+  {
+    auto makeTable = [](float cueX, float cueZ) {
+      Table t; t.mode = kFree;
+      Ball cue; cue.id = 0; cue.number = 0; cue.x = cueX; cue.z = cueZ;
+      t.balls.push_back(cue);
+      return t;
+    };
+    auto addBall = [](Table& t, int number, float x, float z,
+                      bool active = true) {
+      Ball b; b.id = (int)t.balls.size(); b.number = number;
+      b.x = x; b.z = z; b.active = active;
+      t.balls.push_back(b);
+    };
+    const float contact = 2.0f * kBallR;
+    // Impacto frontal: alvo segue a mira, branca para (tangente ~0),
+    // fantasma a 2R do alvo. Direcao nao unitaria e normalizada.
+    {
+      Table t = makeTable(0, -0.5f);
+      addBall(t, 3, 0, 0);
+      AimPreview a = aimPreview(t, 0, 5.0f);
+      fails += check(a.valid && a.hitsBall && a.targetNumber == 3 &&
+                     std::fabs(a.distance - (0.5f - contact)) < 1e-5f &&
+                     std::fabs(std::hypot(a.ghostX, a.ghostZ) - contact) < 1e-5f &&
+                     std::fabs(a.targetDirX) < 1e-5f &&
+                     std::fabs(a.targetDirZ - 1.0f) < 1e-5f &&
+                     a.tangentScale < 1e-5f &&
+                     a.cueDirX == 0 && a.cueDirZ == 0,
+                     "mira: frontal alvo segue a mira e branca para");
+    }
+    // Impacto cortado a 45 graus: alvo e tangente perpendiculares,
+    // fantasma a 2R do alvo, normal a 45 graus da mira.
+    {
+      Table t = makeTable(0, -0.5f);
+      float off = contact * 0.70710678f;  // sin(45) * 2R
+      addBall(t, 5, off, 0);
+      AimPreview a = aimPreview(t, 0, 1);
+      float dot = a.targetDirX * a.cueDirX + a.targetDirZ * a.cueDirZ;
+      fails += check(a.hitsBall && a.targetNumber == 5 &&
+                     std::fabs(std::hypot(a.ghostX - off, a.ghostZ) - contact) < 1e-5f &&
+                     std::fabs(a.targetDirX - 0.70710678f) < 1e-4f &&
+                     std::fabs(a.targetDirZ - 0.70710678f) < 1e-4f &&
+                     std::fabs(dot) < 1e-5f &&
+                     std::fabs(std::hypot(a.cueDirX, a.cueDirZ) - 1.0f) < 1e-5f &&
+                     std::fabs(a.tangentScale - 0.70710678f) < 1e-4f,
+                     "mira: cortado alvo/tangente perpendiculares (90 graus)");
+    }
+    // Sem bola no caminho: para na tabela (centro a kHalfL-kBallR).
+    {
+      Table t = makeTable(0, -0.5f);
+      AimPreview a = aimPreview(t, 0, 1);
+      AimPreview side = aimPreview(t, 1, 0);
+      fails += check(a.valid && !a.hitsBall && a.targetNumber == -1 &&
+                     std::fabs(a.ghostZ - (kHalfL - kBallR)) < 1e-5f &&
+                     std::fabs(a.distance - (kHalfL - kBallR + 0.5f)) < 1e-5f &&
+                     std::fabs(side.ghostX - (kHalfW - kBallR)) < 1e-5f,
+                     "mira: sem bola para na tabela");
+    }
+    // Bola atras ignorada, inativa ignorada, primeira e a mais proxima.
+    {
+      Table t = makeTable(0, 0);
+      addBall(t, 7, 0, -0.4f);          // atras da mira
+      addBall(t, 9, 0, 0.15f, false);   // inativa, seria a primeira
+      addBall(t, 4, 0, 0.6f);           // mais longe
+      addBall(t, 2, 0, 0.3f);           // primeira de verdade
+      AimPreview a = aimPreview(t, 0, 1);
+      fails += check(a.hitsBall && a.targetNumber == 2 &&
+                     std::fabs(a.distance - (0.3f - contact)) < 1e-5f,
+                     "mira: atras/inativa ignoradas, vale a mais proxima");
+      // So bola atras: cai na tabela.
+      Table t2 = makeTable(0, 0);
+      addBall(t2, 7, 0, -0.4f);
+      fails += check(!aimPreview(t2, 0, 1).hitsBall,
+                     "mira: so bola atras nao conta como contato");
+    }
+  }
+
   std::printf("%s: %d testes passaram, %d falhas\n", fails ? "FALHA" : "OK", passed, fails);
   return fails ? 1 : 0;
 }
