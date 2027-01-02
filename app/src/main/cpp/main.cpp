@@ -790,7 +790,7 @@ const MenuButton kButtons[kButtonCount] = {
     {"LOJA DE BOTOES E ITENS", kShop, 1.355f},
     {"MEU TIME", kTeamSelect, 1.20f},
     {"GIRO DA MESA", kMenu, 1.045f},               // suave / passos de 45 graus
-    {"REALIDADE MISTA", kMenu, 0.89f},             // alterna passthrough
+    {"REALIDADE AUMENTADA", kMenu, 0.89f},         // alterna passthrough (RA)
     {"AJUDA: CONTROLES", kHelp, 0.735f},
 };
 
@@ -846,11 +846,12 @@ struct App {
   ModelMesh modelStadium, modelCity, modelPlanet, modelTrophy;
   float yOffset = 0;  // deslocamento render (espaco LOCAL sem chao)
   int hoverButton = -1;
-  float zoom = 1.0f, zoomTarget = 1.0f;  // zoom suave da vista da mesa
+  orbitcam::ZoomCam zoomCam;             // zoom suave (mola amortecida)
+  float zoom = 1.0f;                     // zoom aplicado (espelho p/ mira/render)
   orbitcam::OrbitCam orbit;              // giro ao redor da mesa (vista local)
   Mat4 baseViewProj = matIdentity();     // proj*view do olho, sem zoom/giro
   bool passthroughAvailable = false;     // XR_FB_passthrough presente
-  bool mixedReality = false;             // mesa virtual sobre o ambiente real
+  bool mixedReality = false;             // RA: mesa/pecas sobre o ambiente real (passthrough)
   int hoverRow = -1;                     // linha da loja sob o raio
   int hoverTab = -1;                     // aba da loja sob o raio
   int shopTab = fb::shop::kButtons;      // categoria aberta na loja
@@ -920,20 +921,21 @@ struct App {
     // Analogico de qualquer controle: cima/baixo = zoom, esquerda/direita
     // = girar ao redor da mesa sem sair do lugar. Clique volta a vista
     // original (zoom e giro). Durante a puxada o giro congela.
-    float orbitAxis = 0;
+    float orbitAxis = 0, zoomAxis = 0;
     for (int h = 0; h < 2; h++) {
-      if (std::fabs(hands[h].thumbY) > 0.18f && !game.aiming)
-        zoomTarget = fb::clampZoom(zoomTarget + hands[h].thumbY * dt * 0.85f);
+      if (std::fabs(hands[h].thumbY) > std::fabs(zoomAxis))
+        zoomAxis = hands[h].thumbY;
       if (std::fabs(hands[h].thumbX) > std::fabs(orbitAxis))
         orbitAxis = hands[h].thumbX;
       if (hands[h].thumbPressed) {
-        zoomTarget = 1.0f;
+        zoomCam.reset();
         orbit.reset();
         game.message = "VISTA ORIGINAL";
       }
     }
     orbit.update(orbitAxis, dt, game.aiming);
-    zoom += (zoomTarget - zoom) * std::min(1.0f, dt * 5.0f);
+    zoomCam.update(zoomAxis, dt, game.aiming, fb::kZoomMin, fb::kZoomMax);
+    zoom = zoomCam.value;
     for (int h = 0; h < 2; h++) {
       const HandInput& in = hands[h];
       if (!in.ray.valid) continue;
@@ -950,12 +952,12 @@ struct App {
                                         : "GIRO DA MESA: SUAVE";
               return;
             }
-            if (b == kButtonCount - 2) {  // alterna VR / realidade mista
+            if (b == kButtonCount - 2) {  // alterna VR / realidade aumentada
               if (passthroughAvailable) {
                 mixedReality = !mixedReality;
-                game.message = mixedReality ? "REALIDADE MISTA LIGADA" : "MODO VR COMPLETO";
+                game.message = mixedReality ? "REALIDADE AUMENTADA LIGADA: MESA NO SEU AMBIENTE" : "MODO VR COMPLETO";
               } else {
-                game.message = "REALIDADE MISTA NAO DISPONIVEL NESTE HEADSET";
+                game.message = "REALIDADE AUMENTADA NAO SUPORTADA NESTE HEADSET";
                 game.pulse(h, 0.25f, 0.08f);
               }
               return;
@@ -1136,7 +1138,20 @@ struct App {
         game.startMode(kMenu);
         return;
       }
-      if (in.gripPressed || in.primaryPressed) game.requestReset();
+      if (in.primaryPressed) {  // A/X: realidade aumentada sem reiniciar
+        if (passthroughAvailable) {
+          mixedReality = !mixedReality;
+          game.message = mixedReality
+              ? "REALIDADE AUMENTADA LIGADA: MESA NO SEU AMBIENTE"
+              : "MODO VR COMPLETO";
+          game.pulse(h, 0.4f, 0.05f);
+        } else {
+          game.message = "REALIDADE AUMENTADA NAO SUPORTADA NESTE HEADSET";
+          game.pulse(h, 0.25f, 0.08f);
+        }
+        continue;
+      }
+      if (in.gripPressed) game.requestReset();
       bool canAim = game.myTurn() && game.phase == kAim &&
                     (game.mode == kVsAi || game.mode == kHostPlay ||
                      (game.mode == kGuestPlay && game.guestConnected));
@@ -1184,8 +1199,50 @@ struct App {
 
   // Arenas tematicas originais (entorno modelado por codigo; sem assets,
   // sem escudos/marcas). So visual: nao muda regras nem fisica.
+  // Luz coerente por arena (e neutra na RA, sem saber a luz do comodo).
+  static Lighting arenaLighting(int arena, bool augmented) {
+    Lighting l;
+    if (augmented) {  // RA: luz de comodo neutra, refletores desligados
+      l.keyDir = {0.30f, 0.90f, 0.35f};
+      l.keyColor = {0.82f, 0.80f, 0.76f};
+      l.fillColor = {0.22f, 0.23f, 0.26f};
+      l.skyColor = {0.34f, 0.36f, 0.40f};
+      l.groundColor = {0.22f, 0.20f, 0.17f};
+      l.pointColor[0] = l.pointColor[1] = {0.10f, 0.10f, 0.10f};
+      return l;
+    }
+    if (arena == 1) {  // espacial: azul neon, pontos ciano/magenta
+      l.keyDir = {-0.40f, 0.80f, 0.30f};
+      l.keyColor = {0.55f, 0.70f, 1.0f};
+      l.fillDir = {0.60f, 0.25f, -0.40f};
+      l.fillColor = {0.35f, 0.15f, 0.45f};
+      l.skyColor = {0.10f, 0.14f, 0.30f};
+      l.groundColor = {0.05f, 0.05f, 0.12f};
+      l.pointPos[0] = {-2.6f, 2.4f, -3.0f}; l.pointColor[0] = {0.20f, 0.75f, 0.85f};
+      l.pointPos[1] = {2.6f, 2.4f, -3.0f};  l.pointColor[1] = {0.80f, 0.25f, 0.70f};
+    } else if (arena == 2) {  // urbana: fim de tarde quente, poste
+      l.keyDir = {0.65f, 0.55f, 0.35f};
+      l.keyColor = {1.0f, 0.78f, 0.55f};
+      l.fillColor = {0.20f, 0.24f, 0.36f};
+      l.skyColor = {0.36f, 0.34f, 0.44f};
+      l.groundColor = {0.20f, 0.17f, 0.14f};
+      l.pointPos[0] = {2.2f, 2.7f, -2.9f}; l.pointColor[0] = {0.85f, 0.70f, 0.40f};
+      l.pointPos[1] = {-2.6f, 2.2f, -3.2f}; l.pointColor[1] = {0.25f, 0.30f, 0.45f};
+    } else {  // brasil: estadio noturno, refletores fortes nos cantos
+      l.keyDir = {0.35f, 0.85f, 0.40f};
+      l.keyColor = {0.80f, 0.78f, 0.72f};
+      l.fillColor = {0.18f, 0.24f, 0.40f};
+      l.skyColor = {0.22f, 0.27f, 0.42f};
+      l.groundColor = {0.08f, 0.18f, 0.10f};
+      l.pointPos[0] = {-3.0f, 3.0f, -3.2f}; l.pointColor[0] = {0.65f, 0.62f, 0.50f};
+      l.pointPos[1] = {3.0f, 3.0f, -3.2f};  l.pointColor[1] = {0.65f, 0.62f, 0.50f};
+    }
+    return l;
+  }
+
   template <typename WFn>
   void drawArena(Renderer& r, WFn W, int arena) {
+    r.setLighting(arenaLighting(arena, false));
     auto pseudo = [](int i) {  // deterministico, sem estado
       float v = std::sin(i * 127.1f) * 43758.5453f;
       return v - std::floor(v);
@@ -1200,23 +1257,28 @@ struct App {
         Color c = i % 5 == 0 ? Color{0.55f, 0.90f, 1.0f}
                   : i % 7 == 0 ? Color{1.0f, 0.85f, 0.55f}
                                : Color{0.92f, 0.94f, 1.0f};
-        r.sphere(W(x, y, -3.68f), s, c);
+        r.setMaterial(kMatEmissive);
+        r.sphereLow(W(x, y, -3.68f), s, c);
+        r.setMaterial(kMatDefault);
       }
       // Planeta com anel (modelo CC0) no canto e lua menor
       if (modelPlanet.loaded) {
         r.drawModel(modelPlanet,
                     matCompose(W(-2.35f, 1.85f, -3.55f), 0.4f,
-                               {1.15f, 1.15f, 1.15f}));
+                               {1.15f, 1.15f, 1.15f}),
+                    {1, 1, 1}, Material{0.55f, 0.30f, 40.0f, 0.04f, 0.06f, 6.0f});
       } else {
         r.sphere(W(-2.35f, 2.35f, -3.55f), 0.72f, {0.30f, 0.45f, 0.85f});
         r.sphere(W(-2.48f, 2.48f, -3.48f), 0.30f, {0.20f, 0.70f, 0.55f});
         r.ring(W(-2.35f, 2.32f, -3.50f), 1.15f, {0.75f, 0.80f, 0.95f});
       }
       r.sphere(W(2.55f, 2.65f, -3.60f), 0.30f, {0.82f, 0.84f, 0.88f});
-      // Moldura neon e pilares de luz
+      // Moldura neon e pilares de luz (emissivos)
+      r.setMaterial(kMatEmissive);
       r.beam(W(-2.6f, 0.02f, -3.2f), W(-2.6f, 2.6f, -3.2f), 0.035f, {0.15f, 0.90f, 0.98f});
       r.beam(W(2.6f, 0.02f, -3.2f), W(2.6f, 2.6f, -3.2f), 0.035f, {0.95f, 0.25f, 0.85f});
       r.beam(W(-2.6f, 2.6f, -3.2f), W(2.6f, 2.6f, -3.2f), 0.03f, {0.45f, 0.35f, 0.98f});
+      r.setMaterial(Material{0.95f, 0.03f, 90.0f, 0.22f, 0.0f, 6.0f});  // rocha
       for (int i = 0; i < 8; i++) {  // rochas flutuantes
         float x = -2.9f + pseudo(i + 31) * 5.8f;
         float y = 0.5f + pseudo(i + 77) * 1.9f;
@@ -1227,7 +1289,9 @@ struct App {
       for (int i = -3; i <= 3; i++)
         r.box(W(i * 0.85f, 0.006f, -1.6f), {0.025f, 0.006f, 3.4f}, {0.08f, 0.35f, 0.55f});
     } else if (arena == 2) {  // URBANA: quadra de rua, muro e grafite generico
-      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.23f, 0.23f, 0.25f});  // asfalto
+      r.setMaterial(Material{0.88f, 0.10f, 140.0f, 0.30f, 0.0f, 6.0f});  // asfalto
+      r.box(W(0, -0.05f, -1.2f), {8, 0.1f, 8}, {0.23f, 0.23f, 0.25f});
+      r.setMaterial(kMatDefault);
       for (int i = 0; i < 6; i++)  // faixas e rachaduras do asfalto
         r.box(W(-2.5f + i, 0.004f, -0.4f - (i % 3) * 0.7f),
               {0.55f, 0.005f, 0.07f}, i % 2 ? Color{0.85f, 0.80f, 0.35f}
@@ -1236,7 +1300,8 @@ struct App {
         // Quarteirao urbano CC0 ao fundo (predios, arvores, ruas)
         r.drawModel(modelCity,
                     matCompose(W(0, -0.02f, -6.55f), 0.0f,
-                               {3.4f, 3.4f, 3.4f}));
+                               {3.4f, 3.4f, 3.4f}),
+                    {1, 1, 1}, Material{0.80f, 0.12f, 30.0f, 0.05f, 0.0f, 6.0f});
       } else {
       // Muro de tijolos (fileiras desencontradas)
       for (int row = 0; row < 9; row++) {
@@ -1272,10 +1337,13 @@ struct App {
       }
       }  // fim do fundo urbano procedural
       // Poste de luz da quadra
+      r.setMaterial(kMatMetal);
       r.cyl(W(2.75f, 1.35f, -2.9f), {0.07f, 2.7f, 0.07f}, {0.25f, 0.27f, 0.30f});
       r.beam(W(2.75f, 2.68f, -2.9f), W(2.25f, 2.78f, -2.9f), 0.045f,
              {0.25f, 0.27f, 0.30f});
+      r.setMaterial(kMatEmissive);
       r.sphere(W(2.18f, 2.74f, -2.9f), 0.16f, {1.0f, 0.92f, 0.65f});
+      r.setMaterial(kMatDefault);
     } else {  // BRASIL: estadio generico verde/amarelo/azul, sem escudos
       // Estadio noturno: ceu de fim de tarde em faixas (laranja -> roxo),
       // nuvens translucidas e lua; refletores acesos com feixe e bloom leve
@@ -1307,24 +1375,30 @@ struct App {
             float bob = std::fabs(std::sin(game.fxTime * 3.2f + i * 1.7f +
                                            row)) * 0.035f;
             Color c = kCrowd[(i + row * 2) % 6];
+            r.setMaterial(kMatFabric);
             r.box(W(x, 0.82f + row * 0.36f + bob, z), {0.085f, 0.13f, 0.06f}, c);
-            r.sphere(W(x, 0.93f + row * 0.36f + bob, z), 0.055f,
-                     {0.85f, 0.65f, 0.50f});
+            r.setMaterial(kMatSkin);
+            r.sphereLow(W(x, 0.93f + row * 0.36f + bob, z), 0.055f,
+                        {0.85f, 0.65f, 0.50f});
+            r.setMaterial(kMatDefault);
           }
       }
       // Refletores nos cantos: torre, halo (bloom leve) e feixe ate a mesa
       for (float sx : {-3.35f, 3.35f})
         for (float sz : {-3.55f, 0.75f}) {
+          r.setMaterial(kMatMetal);
           r.cyl(W(sx, 1.45f, sz), {0.07f, 2.9f, 0.07f}, {0.22f, 0.24f, 0.28f});
           r.box(W(sx, 2.98f, sz), {0.55f, 0.30f, 0.08f}, {0.12f, 0.13f, 0.16f});
+          r.setMaterial(kMatEmissive);
           for (int lx = 0; lx < 3; lx++)
-            r.sphere(W(sx - 0.16f + lx * 0.16f, 2.98f, sz + (sz < kTableZ ? 0.06f : -0.06f)),
-                     0.085f, {1.0f, 0.96f, 0.82f});
+            r.sphereLow(W(sx - 0.16f + lx * 0.16f, 2.98f, sz + (sz < kTableZ ? 0.06f : -0.06f)),
+                        0.085f, {1.0f, 0.96f, 0.82f});
+          r.setMaterial(kMatDefault);
           r.alphaSphere(W(sx, 2.98f, sz), {0.85f, 0.55f, 0.30f},
                         {1.0f, 0.92f, 0.65f}, 0.20f);
           r.alphaBeam(W(sx, 2.95f, sz),
                       W(sx * 0.22f, kTableY, kTableZ + (sz - kTableZ) * 0.25f),
-                      0.55f, {1.0f, 0.93f, 0.70f}, 0.055f);
+                      0.55f, {1.0f, 0.93f, 0.70f}, 0.035f);
         }
       // Chuva leve opcional da arena (fios translucidos, sem gotas na lente)
       for (int i = 0; i < 70; i++) {
@@ -1339,7 +1413,8 @@ struct App {
         // e refletores do modelo. Base abaixo do piso p/ gramado em y=0.
         r.drawModel(modelStadium,
                     matCompose(W(0, -0.26f, kTableZ), 0.0f,
-                               {4.4f, 4.4f, 4.4f}));
+                               {4.4f, 4.4f, 4.4f}),
+                    {1, 1, 1}, Material{0.62f, 0.28f, 36.0f, 0.05f, 0.0f, 6.0f});
       } else {
       // Arquibancada em degraus com torcida (pontos coloridos)
       const Color kTier[4] = {{0.05f,0.55f,0.25f},{0.98f,0.82f,0.12f},
@@ -1379,15 +1454,20 @@ struct App {
     if (modelTrophy.loaded)
       r.drawModel(modelTrophy,
                   matCompose(W(2.15f, 0.0f, -2.75f), -0.35f,
-                             {0.5f, 0.5f, 0.5f}));
+                             {0.5f, 0.5f, 0.5f}),
+                  {1.05f, 0.98f, 0.82f},
+                  Material{0.20f, 1.0f, 500.0f, 0.05f, 0.05f, 4.0f});  // metal polido
   }
 
   void drawScene(const HandInput hands[2]) {
     Renderer& r = renderer;
     r.beginFrame(baseViewProj);  // sala fixa
     auto W = [&](float x, float y, float z) { return Vec3{x, y + yOffset, z}; };
-    // Arena equipada (some na realidade mista: aparece o ambiente real)
+    // Arena equipada. Na realidade aumentada o entorno virtual (estadio,
+    // ceu, chao, torcida, trofeu) some por completo: ficam mesa, pecas,
+    // HUD/menu legiveis sobre o ambiente real (passthrough).
     if (!mixedReality) drawArena(r, W, game.arenaTier());
+    else r.setLighting(arenaLighting(game.arenaTier(), true));
     r.beginFrame(matMul(baseViewProj, tableMatrix()));  // mesa gira/zoom
     // Mesa maior (tabua oficial ampliada p/ VR). O estilo vem da mesa/campo
     // equipado na loja: madeira, grama, alambrado e linhas mudam de verdade.
@@ -1421,6 +1501,11 @@ struct App {
     }
     const float tableW = fb::Field::kHalfWidth * 2 + 0.42f;
     const float tableL = fb::Field::kHalfLength * 2 + 0.62f;
+    int tableTier = std::max(0, std::min(4, game.tableTier()));
+    // Madeira com veio procedural (mesa ouro = metal polido; noturna, verniz)
+    r.setMaterial(tableTier == 4 ? Material{0.24f, 0.95f, 500.0f, 0.06f, 0.0f, 4.0f}
+                  : tableTier == 3 ? Material{0.30f, 0.70f, 26.0f, 0.22f, 0.0f, 2.0f}
+                                   : kMatWood);
     r.box(W(0, kTableY - 0.04f, kTableZ), {tableW, 0.08f, tableL}, ts.wood);
     for (int i = 0; i < 14; i++) {  // veios da madeira nas bordas
       float x = -tableW * 0.5f + (i + 0.5f) * tableW / 14.0f;
@@ -1430,7 +1515,9 @@ struct App {
                  ts.wood.b + (ts.woodAlt.b - ts.wood.b) * tone};
       r.box(W(x, kTableY + 0.001f, kTableZ), {tableW / 14.0f - 0.004f, 0.004f, tableL}, vein);
     }
-    // Campo com faixas de grama alternadas
+    // Campo com faixas de grama alternadas; grama sintetica levemente
+    // molhada: microtextura procedural + especular dos refletores.
+    r.setMaterial(kMatGrassWet);
     for (int i = 0; i < 10; i++) {
       float z0 = -fb::Field::kHalfLength + i * (fb::Field::kHalfLength * 2 / 10.0f);
       Color grass = i % 2 ? ts.grassB : ts.grassA;
@@ -1443,11 +1530,14 @@ struct App {
     r.alphaBox(W(0, kTableY + 0.0105f, kTableZ),
                {fb::Field::kHalfWidth * 2 + 0.08f, 0.002f,
                 fb::Field::kHalfLength * 2 + 0.08f},
-               {0.55f, 0.75f, 0.85f}, 0.07f);
+               {0.45f, 0.62f, 0.72f}, 0.05f);
+    // Reflexo alongado dos refletores no gramado molhado (elipses suaves
+    // com gradiente radial, nao retangulos chapados).
     for (float sx : {-0.55f, 0.55f})
-      r.alphaBox(W(sx, kTableY + 0.0115f, kTableZ), {0.16f, 0.002f, 2.45f},
-                 {1.0f, 0.93f, 0.70f}, 0.10f);
-    for (int i = 0; i < 130; i++) {
+      r.glowEllipse(W(sx, kTableY + 0.0115f, kTableZ), 0.42f, 2.30f,
+                    {1.0f, 0.93f, 0.70f}, 0.15f);
+    r.setMaterial(kMatGrassWet);
+    for (int i = 0; i < 40; i++) {  // fios em relevo esparsos (resto e shader)
       float gx = -fb::Field::kHalfWidth +
                  std::fmod(std::sin(i * 127.1f) * 43758.5453f, 1.0f) *
                      fb::Field::kHalfWidth * 2;
@@ -1459,11 +1549,13 @@ struct App {
       r.box(W(gx, kTableY + 0.011f, kTableZ + gz), {0.012f, 0.003f, 0.012f},
             i % 2 ? Color{0.16f, 0.62f, 0.28f} : Color{0.03f, 0.32f, 0.14f});
     }
+    r.setMaterial(kMatWood);
     for (float sx : {-tableW * 0.42f, tableW * 0.42f})
       for (float sz : {-tableL * 0.42f, tableL * 0.42f})
         r.box(W(sx, kTableY / 2 - 0.04f, kTableZ + sz), {0.10f, kTableY - 0.08f, 0.10f},
               {ts.wood.r * 0.7f, ts.wood.g * 0.7f, ts.wood.b * 0.7f});
-    // Alambrado baixo em volta do campo
+    // Alambrado baixo em volta do campo (metal pintado + filete brilhante)
+    r.setMaterial(Material{0.42f, 0.55f, 400.0f, 0.08f, 0.0f, 4.0f});
     for (float sx : {-fb::Field::kHalfWidth - 0.045f, fb::Field::kHalfWidth + 0.045f}) {
       r.box(W(sx, kTableY + 0.035f, kTableZ), {0.02f, 0.07f, fb::Field::kHalfLength * 2 + 0.1f}, ts.rail);
       r.box(W(sx, kTableY + 0.075f, kTableZ), {0.03f, 0.015f, fb::Field::kHalfLength * 2 + 0.1f},
@@ -1472,6 +1564,7 @@ struct App {
     // Linhas do campo (cor do estilo equipado; traves seguem brancas)
     float lineY = kTableY + 0.011f;
     Color white{0.95f, 0.97f, 0.98f};
+    r.setMaterial(kMatPaint);  // tinta das linhas/traves, semi-brilhante
     auto line = [&](float x, float z, float w, float d) {
       r.box(W(x, lineY, kTableZ + z), {w, 0.004f, d}, ts.line);
     };
@@ -1528,10 +1621,27 @@ struct App {
     for (size_t i = 0; i < game.match.bodies.size(); i++) {
       const fb::Body& b = game.match.bodies[i];
       Vec3 p = physToWorld(game.renderX[i], game.renderZ[i], kTableY);
-      // Sombra simples sob a peca
-      float shadowD = b.isGk ? fb::kGkHalfW * 2.3f : b.r * 2.25f;
-      r.alphaDisc({p.x + 0.014f, p.y + 0.010f, p.z + 0.014f}, shadowD, 0.003f,
-                  {0.01f, 0.05f, 0.03f}, 0.42f, false);
+      // Oclusao de contato suave (gradiente radial) + sombra deslocada
+      // contra a direcao da luz principal da arena (sem shadow map).
+      {
+        Vec3 kd = normalize(r.lighting().keyDir);
+        float hgt = b.isBall ? 0.020f : 0.055f;
+        float ox = -kd.x / std::max(kd.y, 0.25f) * hgt;
+        float oz = -kd.z / std::max(kd.y, 0.25f) * hgt;
+        if (b.isGk) {
+          r.shadow({p.x + ox, p.y + 0.010f, p.z + oz},
+                   fb::kGkHalfW * 2.55f, fb::kGkHalfD * 3.4f, 0.50f,
+                   game.isGuest() ? 3.14159f : 0.0f);
+          r.shadow({p.x + ox * 0.4f, p.y + 0.0105f, p.z + oz * 0.4f},
+                   fb::kGkHalfW * 2.15f, fb::kGkHalfD * 2.5f, 0.38f,
+                   game.isGuest() ? 3.14159f : 0.0f);
+        } else {
+          r.shadow({p.x + ox, p.y + 0.010f, p.z + oz}, b.r * 2.85f,
+                   b.r * 2.85f, b.isBall ? 0.42f : 0.50f);
+          r.shadow({p.x + ox * 0.35f, p.y + 0.0105f, p.z + oz * 0.35f},
+                   b.r * 2.15f, b.r * 2.15f, 0.40f);
+        }
+      }
       // Rastro de movimento no botao/bola rapido (feixe translucido atras)
       {
         float sp = std::hypot(b.vx, b.vz);
@@ -1547,6 +1657,7 @@ struct App {
       }
       if (b.isBall) {
         // Disco achatado amarelo com bisel e faixa branca (gira no plano)
+        r.setMaterial(kMatPlastic);
         r.disc({p.x, p.y + 0.016f, p.z}, b.r * 2, 0.014f, {0.98f, 0.80f, 0.10f}, b.angle);
         float ca = std::cos(b.angle), sa = std::sin(b.angle);
         r.box({p.x, p.y + 0.024f, p.z}, {b.r * 1.7f, 0.004f, b.r * 0.5f},
@@ -1577,26 +1688,52 @@ struct App {
       Color trim = b.isGk ? Color{0.98f, 0.80f, 0.12f}
                           : (matIdx == 0 ? kit.sec : matCol);
       float flip = game.isGuest() ? 3.14159f : 0.0f;
+      // Material fisico do tier equipado (plastico brilhante -> titanio).
+      static const Material kTierMat[8] = {
+          kMatPlastic,                                        // plastico
+          Material{0.55f, 0.35f, 30.0f, 0.32f, 0.0f, 2.0f},  // madeira
+          Material{0.38f, 0.85f, 500.0f, 0.08f, 0.0f, 4.0f}, // bronze
+          Material{0.26f, 0.95f, 600.0f, 0.05f, 0.0f, 4.0f}, // prata
+          Material{0.22f, 1.00f, 600.0f, 0.05f, 0.03f, 4.0f},// ouro
+          Material{0.18f, 1.00f, 700.0f, 0.04f, 0.02f, 4.0f},// platina
+          Material{0.10f, 1.00f, 800.0f, 0.10f, 0.14f, 0.0f},// diamante
+          Material{0.34f, 0.90f, 650.0f, 0.09f, 0.0f, 4.0f}, // titanio
+      };
+      Material tierMat = kTierMat[std::max(0, std::min(7, matIdx))];
       // Caixa colecionavel equipada: acabamento/borda nos botoes do seu time.
       int box = b.team == game.myTeam() ? game.boxTier() : 0;
       Color boxCol = shopItemColor(fb::shop::kBoxes, box);
+      r.setMaterial(box >= 2 ? kMatMetal : kMatPlastic);
       if (b.isGk) {
         if (box > 0)  // moldura da caixa sob o bloco do goleiro
           r.box({p.x, p.y + 0.012f, p.z},
                 {fb::kGkHalfW * 2.14f, 0.010f, fb::kGkHalfD * 2.35f}, boxCol, flip);
         // Goleiro: bloco retangular com faixa e numero
+        r.setMaterial(tierMat);
         r.box({p.x, p.y + 0.030f, p.z}, {fb::kGkHalfW * 2, 0.042f, fb::kGkHalfD * 2}, main, flip);
         r.box({p.x, p.y + 0.053f, p.z}, {fb::kGkHalfW * 2.02f, 0.008f, fb::kGkHalfD * 1.2f}, trim, flip);
         r.box({p.x, p.y + 0.030f, p.z}, {fb::kGkHalfW * 0.35f, 0.044f, fb::kGkHalfD * 2.05f}, dark, flip);
         r.textFlat("1", {p.x, p.y + 0.058f, p.z}, 0.045f, {0.10f, 0.10f, 0.12f}, flip);
-        {  // goleiro em miniatura sobre o bloco, bracos abertos
+        {  // goleiro em miniatura sobre o bloco, bracos abertos c/ luvas
           float by = p.y + 0.058f;
+          r.setMaterial(kMatFabric);
           r.box({p.x, by + 0.034f, p.z}, {0.062f, 0.046f, 0.034f}, kit.prim);
-          for (float lx : {-0.062f, 0.062f})
+          r.box({p.x, by + 0.012f, p.z}, {0.050f, 0.014f, 0.030f}, kit.sec);
+          for (float lx : {-0.062f, 0.062f}) {
             r.beam({p.x + lx * 0.45f, by + 0.050f, p.z},
-                   {p.x + lx, by + 0.030f, p.z}, 0.012f, kit.prim);
-          r.sphere({p.x, by + 0.072f, p.z}, 0.036f, {0.88f, 0.68f, 0.52f});
-          r.disc({p.x, by + 0.086f, p.z}, 0.038f, 0.010f, {0.12f, 0.09f, 0.07f});
+                   {p.x + lx * 0.78f, by + 0.040f, p.z}, 0.014f, kit.prim);  // manga
+            r.setMaterial(kMatSkin);
+            r.beam({p.x + lx * 0.78f, by + 0.040f, p.z},
+                   {p.x + lx, by + 0.030f, p.z}, 0.010f, {0.88f, 0.68f, 0.52f});
+            r.setMaterial(kMatPlastic);
+            r.sphere({p.x + lx, by + 0.028f, p.z}, 0.018f, {0.96f, 0.80f, 0.15f});  // luva
+            r.setMaterial(kMatFabric);
+          }
+          r.setMaterial(kMatSkin);
+          r.cyl({p.x, by + 0.058f, p.z}, {0.014f, 0.012f, 0.014f}, {0.88f, 0.68f, 0.52f});
+          r.ellipsoid({p.x, by + 0.074f, p.z}, {0.034f, 0.040f, 0.034f}, {0.88f, 0.68f, 0.52f});
+          r.setMaterial(kMatHair);
+          r.ellipsoid({p.x, by + 0.086f, p.z}, {0.037f, 0.024f, 0.037f}, {0.12f, 0.09f, 0.07f});
         }
       } else {
         if (box == 1) {  // CAIXA BAIRRO: borda colorida grossa
@@ -1623,6 +1760,7 @@ struct App {
           }
         }
         // Botao tronco-conico de acrilico: base, faixa e numero
+        r.setMaterial(tierMat);
         r.button({p.x, p.y + 0.026f, p.z}, b.r * 2, 0.034f, main, b.angle);
         r.disc({p.x, p.y + 0.044f, p.z}, b.r * 1.28f, 0.005f, trim);
         r.disc({p.x, p.y + 0.047f, p.z}, b.r * 1.02f, 0.005f, dark);
@@ -1639,42 +1777,75 @@ struct App {
         snprintf(num, sizeof(num), "%d", b.number);
         r.textFlat(num, {p.x, p.y + 0.051f, p.z}, b.number >= 10 ? 0.034f : 0.042f,
                    {0.97f, 0.97f, 0.97f}, flip);
-        // Jogador em miniatura sobre a base: chuteiras, calcao, camisa do
-        // time (tecido), bracos e cabeca; plastico com micro imperfeicoes.
+        // Jogador em miniatura sobre a base: chuteira, meiao, coxa, calcao,
+        // camisa de tecido fosco com manga, antebraco, pescoco, cabeca e
+        // cabelo. Proporcoes levemente estilizadas p/ leitura em VR.
         {
           float face = b.team == fb::kPlayer ? 1.0f : -1.0f;
           if (game.isGuest()) face = -face;
-          float by = p.y + 0.052f;
-          for (float lx : {-0.016f, 0.016f}) {
-            r.box({p.x + lx, by + 0.004f, p.z + face * 0.010f},
-                  {0.016f, 0.008f, 0.034f}, {0.08f, 0.08f, 0.10f});  // chuteira
-            r.box({p.x + lx, by + 0.020f, p.z}, {0.015f, 0.026f, 0.016f},
-                  {0.88f, 0.68f, 0.52f});  // perna/meiao
+          // Inercia visual: tronco/cabeca atrasam contra o movimento do
+          // botao (pes ficam na base), bracos balancam com a velocidade e
+          // ha um balanco leve parado, dessincronizado por numero/time.
+          // So desenho: fisica, rede e regras nao mudam.
+          float wvx = game.isGuest() ? -b.vx : b.vx;
+          float wvz = game.isGuest() ? -b.vz : b.vz;
+          float spd = std::hypot(wvx, wvz);
+          float leanK = std::min(1.0f, spd / 1.6f);
+          float leanX = spd > 0.01f ? -wvx / spd * 0.020f * leanK : 0.0f;
+          float leanZ = spd > 0.01f ? -wvz / spd * 0.020f * leanK : 0.0f;
+          float idle = std::sin(game.fxTime * 2.1f + b.number * 1.37f +
+                                b.team * 2.9f) * 0.0016f;
+          float swing = std::sin(game.fxTime * (4.0f + spd * 5.0f) +
+                                 b.number * 1.37f) *
+                        std::min(0.016f, spd * 0.010f);
+          float by = p.y + 0.052f + idle;
+          Color skin{0.88f, 0.68f, 0.52f};
+          for (float lx : {-0.015f, 0.015f}) {
+            r.setMaterial(kMatPlastic);
+            r.box({p.x + lx, by + 0.004f, p.z + face * 0.011f},
+                  {0.016f, 0.008f, 0.036f}, {0.08f, 0.08f, 0.10f});  // chuteira
+            r.setMaterial(kMatFabric);
+            r.box({p.x + lx, by + 0.017f, p.z}, {0.014f, 0.020f, 0.015f},
+                  kit.sec);  // meiao
+            r.setMaterial(kMatSkin);
+            r.box({p.x + lx, by + 0.031f, p.z}, {0.015f, 0.010f, 0.016f},
+                  skin);  // coxa
           }
-          r.box({p.x, by + 0.040f, p.z}, {0.052f, 0.020f, 0.030f},
+          r.setMaterial(kMatFabric);
+          r.box({p.x + leanX * 0.30f, by + 0.042f, p.z + leanZ * 0.30f}, {0.052f, 0.018f, 0.030f},
                 kit.sec);  // calcao
-          r.box({p.x, by + 0.068f, p.z}, {0.058f, 0.040f, 0.032f},
-                kit.prim);  // camisa
-          for (float lx : {-0.040f, 0.040f})
-            r.beam({p.x + lx * 0.7f, by + 0.082f, p.z},
-                   {p.x + lx, by + 0.048f, p.z + face * 0.008f}, 0.011f,
-                   kit.prim);  // braco/manga
-          r.sphere({p.x, by + 0.102f, p.z}, 0.034f, {0.88f, 0.68f, 0.52f});
-          r.disc({p.x, by + 0.116f, p.z}, 0.036f, 0.010f,
-                 {0.12f, 0.09f, 0.07f});  // cabelo
-          for (int k = 0; k < 3; k++) {  // riscos/poeira no plastico
-            float a = b.id * 2.39f + k * 2.1f;
-            r.sphere({p.x + std::cos(a) * b.r * 0.82f, p.y + 0.040f,
-                      p.z + std::sin(a) * b.r * 0.82f},
-                     0.006f, {dark.r * 0.7f, dark.g * 0.7f, dark.b * 0.7f});
+          r.box({p.x + leanX * 0.65f, by + 0.070f, p.z + leanZ * 0.65f}, {0.056f, 0.042f, 0.031f},
+                kit.prim);  // camisa (tecido fosco)
+          r.box({p.x + leanX * 0.85f, by + 0.088f, p.z + leanZ * 0.85f}, {0.060f, 0.010f, 0.033f},
+                kit.prim);  // ombros
+          for (float lx : {-0.041f, 0.041f}) {
+            r.setMaterial(kMatFabric);
+            r.beam({p.x + leanX * 0.85f + lx * 0.68f, by + 0.086f,
+                    p.z + leanZ * 0.85f},
+                   {p.x + leanX * 0.9f + lx * 0.88f, by + 0.068f,
+                    p.z + leanZ * 0.9f + face * 0.004f + swing * (lx > 0 ? 1 : -1)},
+                   0.015f, kit.prim);  // manga curta
+            r.setMaterial(kMatSkin);
+            r.beam({p.x + leanX * 0.9f + lx * 0.88f, by + 0.068f,
+                    p.z + leanZ * 0.9f + face * 0.004f + swing * (lx > 0 ? 1 : -1)},
+                   {p.x + leanX + lx, by + 0.046f,
+                    p.z + leanZ + face * 0.009f + swing * 1.6f * (lx > 0 ? 1 : -1)},
+                   0.010f, skin);  // antebraco/mao
           }
+          r.setMaterial(kMatSkin);
+          r.cyl({p.x + leanX, by + 0.094f, p.z + leanZ}, {0.013f, 0.010f, 0.013f}, skin);
+          r.ellipsoid({p.x + leanX, by + 0.110f, p.z + leanZ}, {0.033f, 0.040f, 0.033f}, skin);
+          r.setMaterial(kMatHair);
+          r.ellipsoid({p.x + leanX, by + 0.122f, p.z + leanZ - face * 0.003f},
+                      {0.036f, 0.024f, 0.036f}, {0.12f, 0.09f, 0.07f});  // cabelo
         }
         if (box == 3)  // selo/gema da caixa lenda
           r.sphere({p.x + b.r * 0.62f, p.y + 0.052f, p.z - b.r * 0.62f}, 0.016f,
                    {0.75f, 0.35f, 0.98f});
       }
     }
-    // Aneis de impacto e particulas
+    // Aneis de impacto e particulas (emissivos leves)
+    r.setMaterial(kMatEmissive);
     for (auto& ring : game.rings) {
       float t = ring.age / 0.45f;
       Vec3 p = physToWorld(ring.x, ring.z, kTableY + 0.014f);
@@ -1696,6 +1867,7 @@ struct App {
         const fb::Body& b = game.match.bodies[i];
         if (b.id != game.aimDiscId) continue;
         Vec3 p = physToWorld(game.renderX[i], game.renderZ[i], kTableY + 0.012f);
+        r.setMaterial(kMatEmissive);
         r.ring(p, b.r * 2.7f, palTier == 0 ? Color{0.98f, 0.85f, 0.15f} : palCol);
         float dx = game.aimStartX - game.aimCurX;
         float dz = game.aimStartZ - game.aimCurZ;
@@ -1715,6 +1887,8 @@ struct App {
           Vec3 back = p - dirW * (b.r + 0.045f + power * 0.05f);
           float rotY = std::atan2(-dirW.x, -dirW.z);
           float bladeW = 0.13f + palTier * 0.012f;
+          r.setMaterial(palTier == 0 ? kMatWood
+                        : palTier >= 3 ? kMatMetal : kMatPlastic);
           r.box({back.x, kTableY + 0.030f + yOffset, back.z},
                 {bladeW, 0.016f + palTier * 0.002f, 0.030f}, palCol, rotY);
           if (palTier >= 2)
@@ -1731,6 +1905,7 @@ struct App {
       }
     }
     r.beginFrame(matMul(baseViewProj, panelMatrix()));  // paineis na frente
+    r.setMaterial(kMatMatte);  // painel fosco: sem brilho lavando o texto
     // HUD limpa no alto, fixa (fora do menu/ajuda, que tem painel proprio).
     if (game.mode != kMenu && game.mode != kHelp) {
     r.alphaBox(W(0, 2.04f, -3.33f), {2.55f, 0.68f, 0.02f},
@@ -1798,9 +1973,9 @@ struct App {
         if (i == kButtonCount - 3)
           label = orbit.snap ? "GIRO DA MESA: [45 GRAUS]" : "GIRO DA MESA: [SUAVE]";
         if (i == kButtonCount - 2)
-          label = !passthroughAvailable ? "REALIDADE MISTA: INDISPONIVEL"
-                  : mixedReality ? "REALIDADE MISTA: [LIGADA]"
-                                 : "REALIDADE MISTA: [DESLIGADA]";
+          label = !passthroughAvailable ? "REALIDADE AUMENTADA: NAO SUPORTADA"
+                  : mixedReality ? "REALIDADE AUMENTADA: [LIGADA]"
+                                 : "REALIDADE AUMENTADA: [DESLIGADA]";
         Color tc = disabled ? Color{0.45f, 0.48f, 0.52f}
                    : hover ? Color{1.0f, 0.95f, 0.70f}
                            : Color{0.97f, 0.98f, 1.0f};
@@ -1824,14 +1999,16 @@ struct App {
           "ANALOGICO ESQ/DIR: GIRA AO REDOR DA MESA",
           "ANALOGICO CIMA/BAIXO: ZOOM",
           "CLIQUE NO ANALOGICO: VISTA ORIGINAL",
-          "GRIP OU A/X: REINICIA A PARTIDA",
+          "GRIP: REINICIA A PARTIDA",
+          "A/X: REALIDADE AUMENTADA (MESA NO",
+          "SEU AMBIENTE, SEM REINICIAR) OU NO MENU",
           "B/Y: VOLTA AO MENU",
           "2 JOGADORES: MESMA REDE WI-FI,",
           "UM CRIA A SALA E O OUTRO ENTRA",
           "MODELOS 3D CC0: MINT.GG (CREDITS.MD)",
       };
-      for (int i = 0; i < 11; i++)
-        fitText(r, lines[i], W(0, 1.70f - i * 0.115f, kMenuZ), 1.80f, 0.058f,
+      for (int i = 0; i < (int)(sizeof(lines) / sizeof(lines[0])); i++)
+        fitText(r, lines[i], W(0, 1.74f - i * 0.102f, kMenuZ), 1.80f, 0.054f,
                 {0.88f, 0.92f, 0.97f});
       r.text("GATILHO OU B/Y: VOLTAR", W(0, 0.48f, kMenuZ), 0.055f,
              {0.98f, 0.85f, 0.15f});
@@ -1876,6 +2053,7 @@ struct App {
         Color col = shopItemColor(item.category, item.variant);
         if (!owned && !afford && !locked) col = {col.r * 0.55f, col.g * 0.55f, col.b * 0.55f};
         float px = -1.02f;
+        r.setMaterial(kMatPlastic);
         if (item.category == fb::shop::kButtons) {
           r.button(W(px, rowY, kMenuZ + 0.05f), 0.105f, 0.035f, col);
         } else if (item.category == fb::shop::kBoxes) {
@@ -1913,6 +2091,7 @@ struct App {
                    item.variant == 3 ? Color{0.55f, 0.45f, 0.98f}
                                      : Color{0.25f, 0.85f, 0.95f});
         }
+        r.setMaterial(kMatMatte);
         textLeft(item.name, -0.88f, rowY + 0.027f, 0.058f,
                  locked ? Color{0.55f, 0.60f, 0.68f} : Color{0.97f, 0.98f, 1.0f});
         std::string sub = std::string(fb::shop::rarityName(item.rarity)) + " - " +
@@ -1948,10 +2127,12 @@ struct App {
         Color bg = i == game.myKit ? Color{0.16f, 0.35f, 0.20f} : Color{0.08f, 0.16f, 0.24f};
         r.box(W(cx, cy, kMenuZ), {0.44f, 0.17f, 0.02f}, bg);
         const fb::TeamKit& k = fb::kKits[i];
+        r.setMaterial(kMatPlastic);
         r.button(W(cx - 0.14f, cy, kMenuZ + 0.05f), 0.12f, 0.04f,
                  {k.primary.r, k.primary.g, k.primary.b});
         r.disc(W(cx - 0.14f, cy + 0.022f, kMenuZ + 0.05f), 0.075f, 0.006f,
                {k.secondary.r, k.secondary.g, k.secondary.b});
+        r.setMaterial(kMatMatte);
         r.text(k.name, W(cx + 0.07f, cy, kMenuZ + 0.02f), 0.042f, {0.97f, 0.98f, 1.0f});
       }
       // Editor do time proprio
@@ -1987,6 +2168,7 @@ struct App {
     // Raios dos controles: na posicao fisica da mao (sem giro/zoom),
     // terminando onde a mesa girada aparece.
     r.beginFrame(baseViewProj);
+    r.setMaterial(kMatEmissive);
     for (int h = 0; h < 2; h++) {
       if (!hands[h].ray.valid) continue;
       Vec3 o = hands[h].ray.origin;
@@ -2124,7 +2306,7 @@ struct XrApp {
   bool prevPrimary[2] = {false, false};
   bool prevSecondary[2] = {false, false};
   bool prevThumb[2] = {false, false};
-  // Passthrough (realidade mista)
+  // Passthrough (realidade aumentada)
   XrPassthroughFB passthrough = XR_NULL_HANDLE;
   XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
   PFN_xrCreatePassthroughFB createPassthrough = nullptr;
@@ -2281,7 +2463,7 @@ struct XrApp {
               "xrCreatePassthroughLayerFB"))
       return;
     app.passthroughAvailable = true;
-    LOGI("Passthrough disponivel (realidade mista)");
+    LOGI("Passthrough disponivel (realidade aumentada)");
   }
 
   bool createActions() {
@@ -2590,6 +2772,9 @@ struct XrApp {
           Mat4 view = viewFromPose(views[eye].pose);
           // drawScene aplica zoom/giro so na mesa e zoom nos paineis.
           app.baseViewProj = matMul(proj, view);
+          app.renderer.setEyePos({views[eye].pose.position.x,
+                                  views[eye].pose.position.y,
+                                  views[eye].pose.position.z});
           app.drawScene(hands);
 
           glBindFramebuffer(GL_FRAMEBUFFER, 0);

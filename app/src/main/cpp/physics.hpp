@@ -163,13 +163,18 @@ static constexpr int kCoinsHatTrick = 30;
 
 // Peteleco: impulso direto no botao. dir normalizada, power 0..1.
 // Material afeta forca (ate +12%) e precisao (curva de resposta da puxada).
-inline float flick(Body& b, float dirX, float dirZ, float power, int materialIdx = 0) {
+// Palheta equipada soma bonus pequeno (shop.hpp): powerBonus e fracao de
+// forca (max 0.02) e precisionBonus achata a curva de resposta (max 0.02);
+// total maximo ~+4%. Sem palheta (IA), os bonus sao zero.
+inline float flick(Body& b, float dirX, float dirZ, float power, int materialIdx = 0,
+                   float powerBonus = 0.0f, float precisionBonus = 0.0f) {
   float len = std::hypot(dirX, dirZ);
   if (len == 0) len = 1;
   const Material& mat = materialAt(materialIdx);
   float shaped = std::pow(std::max(0.0f, std::min(1.0f, power)),
-                          1.18f - mat.precision * 0.035f);
-  float v = (0.35f + shaped * 2.75f) * (0.94f + mat.power * 0.02f);
+                          1.18f - mat.precision * 0.035f - precisionBonus);
+  float v = (0.35f + shaped * 2.75f) * (0.94f + mat.power * 0.02f) *
+            (1.0f + powerBonus);
   b.vx = (dirX / len) * v;
   b.vz = (dirZ / len) * v;
   return v;
@@ -178,6 +183,32 @@ inline float flick(Body& b, float dirX, float dirZ, float power, int materialIdx
 inline void recordImpact(Match& m, float x, float z, float relSpeed, bool ball) {
   if (relSpeed < 0.25f || m.impacts.size() >= 24) return;
   m.impacts.push_back({x, z, std::min(1.0f, relSpeed / 2.2f), ball});
+}
+
+// Restituicao diferenciada e dependente da velocidade do choque: impacto
+// fraco devolve mais (acrilico vivo), pancada forte absorve mais.
+inline float restitutionFor(const Body& a, const Body& b, float relSpeed) {
+  float base = (a.isBall || b.isBall) ? 0.90f : 0.84f;
+  float soft = std::min(0.10f, relSpeed * 0.045f);
+  return base - soft;
+}
+// Atrito tangencial do choque: impulso limitado a mu*jn; transfere giro
+// (efeito) sem criar energia. tangVel = velocidade tangencial relativa.
+inline void applyTangentialFriction(Body& a, Body& b, float nx, float nz,
+                                    float normalImpulse, float totalInv) {
+  float tx = -nz, tz = nx;
+  float tangVel = (b.vx - a.vx) * tx + (b.vz - a.vz) * tz;
+  const float mu = 0.16f;
+  float jt = -tangVel / totalInv;
+  float maxJt = mu * std::fabs(normalImpulse);
+  jt = std::max(-maxJt, std::min(maxJt, jt));
+  a.vx -= jt * tx / a.mass; a.vz -= jt * tz / a.mass;
+  b.vx += jt * tx / b.mass; b.vz += jt * tz / b.mass;
+  // Giro pelo atrito na borda (disco-bola gira mais; botao pesado, menos).
+  float spinA = a.isBall ? 5.0f : (a.isGk ? 0.8f : 2.2f);
+  float spinB = b.isBall ? 5.0f : (b.isGk ? 0.8f : 2.2f);
+  a.spin = std::max(-14.0f, std::min(14.0f, a.spin + tangVel * spinA * 0.35f));
+  b.spin = std::max(-14.0f, std::min(14.0f, b.spin - tangVel * spinB * 0.35f));
 }
 
 inline bool collideCircles(Match& m, Body& a, Body& b) {
@@ -198,14 +229,12 @@ inline bool collideCircles(Match& m, Body& a, Body& b) {
   recordImpact(m, (a.x + b.x) * 0.5f, (a.z + b.z) * 0.5f, -rel, a.isBall || b.isBall);
   if (a.isBall && !b.isBall) m.lastTouchTeam = b.team;
   if (b.isBall && !a.isBall) m.lastTouchTeam = a.team;
-  float restitution = (a.isBall || b.isBall) ? 0.88f : 0.82f;
+  float restitution = restitutionFor(a, b, -rel);
   float j = -(1.0f + restitution) * rel / totalInv;
   a.vx -= j * nx / a.mass; a.vz -= j * nz / a.mass;
   b.vx += j * nx / b.mass; b.vz += j * nz / b.mass;
-  // Giro visual do disco-bola pelo atrito tangencial do choque.
-  float tang = rvx * -nz + rvz * nx;
-  if (a.isBall) a.spin += tang * 6.0f;
-  if (b.isBall) b.spin -= tang * 6.0f;
+  (void)rvx; (void)rvz;
+  applyTangentialFriction(a, b, nx, nz, j, totalInv);
   return true;
 }
 
@@ -235,10 +264,24 @@ inline bool collideCircleBlock(Match& m, Body& c, Body& gk) {
   if (rel >= 0) return true;
   recordImpact(m, closestX, closestZ, -rel, c.isBall);
   if (c.isBall) m.lastTouchTeam = gk.team;
-  float restitution = (c.isBall ? 0.80f : 0.76f) + materialAt(m.material[gk.team]).defense * 0.012f;
+  // Goleiro-bloco: mais morto que botao comum (absorve), defesa do material
+  // devolve um pouco; pancada forte absorve mais.
+  float restitution = (c.isBall ? 0.80f : 0.74f) +
+                      materialAt(m.material[gk.team]).defense * 0.012f -
+                      std::min(0.08f, -rel * 0.035f);
+  restitution = std::max(0.55f, std::min(0.92f, restitution));
   float j = -(1.0f + restitution) * rel / totalInv;
   c.vx += j * nx / c.mass; c.vz += j * nz / c.mass;
   gk.vx -= j * nx / gk.mass; gk.vz -= j * nz / gk.mass;
+  // Atrito tangencial na face do bloco (bola sai com efeito).
+  float tx = -nz, tz = nx;
+  float tangVel = (c.vx - gk.vx) * tx + (c.vz - gk.vz) * tz;
+  float jt = std::max(-0.14f * std::fabs(j),
+                      std::min(0.14f * std::fabs(j), -tangVel / totalInv));
+  c.vx += jt * tx / c.mass; c.vz += jt * tz / c.mass;
+  gk.vx -= jt * tx / gk.mass; gk.vz -= jt * tz / gk.mass;
+  if (c.isBall)
+    c.spin = std::max(-14.0f, std::min(14.0f, c.spin - tangVel * 1.8f));
   return true;
 }
 
@@ -260,7 +303,15 @@ inline void collidePost(Match& m, Body& b, float px, float pz) {
   float vn = b.vx * nx + b.vz * nz;
   if (vn < 0) {
     recordImpact(m, px, pz, -vn, b.isBall);
-    b.vx -= 1.85f * vn * nx; b.vz -= 1.85f * vn * nz;
+    // Trave de metal: bola rebate viva, botao pesado menos; perda tangencial.
+    float rest = (b.isBall ? 0.88f : 0.78f) - std::min(0.08f, -vn * 0.04f);
+    float tx = -nz, tz = nx;
+    float vt = b.vx * tx + b.vz * tz;
+    b.vx -= (1.0f + rest) * vn * nx;
+    b.vz -= (1.0f + rest) * vn * nz;
+    b.vx -= vt * 0.18f * tx;  // atrito tangencial na trave
+    b.vz -= vt * 0.18f * tz;
+    b.spin = std::max(-14.0f, std::min(14.0f, b.spin + vt * (b.isBall ? 2.0f : 0.8f)));
   }
 }
 
@@ -268,25 +319,48 @@ inline void walls(Match& m, Body& b) {
   const float hw = Field::kHalfWidth, hl = Field::kHalfLength, gw = Field::kGoalHalfWidth;
   float rx = b.isGk ? b.halfW : b.r;
   float rz = b.isGk ? b.halfD : b.r;
-  if (b.x < -hw + rx) { recordImpact(m, -hw, b.z, std::fabs(b.vx), b.isBall); b.x = -hw + rx; b.vx = std::fabs(b.vx) * 0.72f; }
-  if (b.x > hw - rx) { recordImpact(m, hw, b.z, std::fabs(b.vx), b.isBall); b.x = hw - rx; b.vx = -std::fabs(b.vx) * 0.72f; }
-  for (int s = 0; s < 2; s++) {
-    float side = s == 0 ? -1.0f : 1.0f;
+  // Alambrado: restituição menor que peça-peça e perda tangencial (o feltro/
+  // borracha "segura" a peça ao raspar), com giro induzido pelo raspão.
+  auto bounceX = [&](float wallX) {
+    if (std::fabs(b.vx) > 0.01f) recordImpact(m, wallX, b.z, std::fabs(b.vx), b.isBall);
+    float rest = (b.isBall ? 0.68f : b.isGk ? 0.50f : 0.60f) -
+                 std::min(0.08f, std::fabs(b.vx) * 0.04f);
+    float tangKeep = b.isBall ? 0.82f : 0.74f;
+    b.spin = std::max(-14.0f, std::min(14.0f,
+                      b.spin + b.vz * (b.vx > 0 ? -1.0f : 1.0f) *
+                                   (b.isBall ? 1.6f : 0.7f)));
+    b.vx = -b.vx * rest;
+    b.vz *= tangKeep;
+  };
+  auto bounceZ = [&](float wallZ) {
+    if (std::fabs(b.vz) > 0.01f) recordImpact(m, b.x, wallZ, std::fabs(b.vz), b.isBall);
+    float rest = (b.isBall ? 0.68f : b.isGk ? 0.50f : 0.60f) -
+                 std::min(0.08f, std::fabs(b.vz) * 0.04f);
+    float tangKeep = b.isBall ? 0.82f : 0.74f;
+    b.spin = std::max(-14.0f, std::min(14.0f,
+                      b.spin + b.vx * (b.vz > 0 ? 1.0f : -1.0f) *
+                                   (b.isBall ? 1.6f : 0.7f)));
+    b.vz = -b.vz * rest;
+    b.vx *= tangKeep;
+  };
+  if (b.x < -hw + rx) { b.x = -hw + rx; if (b.vx < 0) bounceX(-hw); }
+  if (b.x > hw - rx) { b.x = hw - rx; if (b.vx > 0) bounceX(hw); }
+  for (int sideI = 0; sideI < 2; sideI++) {
+    float side = sideI == 0 ? -1.0f : 1.0f;
     float line = side * hl;
     bool beyond = side > 0 ? b.z > line - rz : b.z < line + rz;
     if (!beyond) continue;
     bool inMouth = std::fabs(b.x) < gw - b.r * 0.35f;
     if (b.isBall && inMouth) {
       float net = side * (hl + Field::kGoalDepth - b.r);
-      if (side > 0 ? b.z > net : b.z < net) { b.z = net; b.vz = -b.vz * 0.25f; }
+      if (side > 0 ? b.z > net : b.z < net) { b.z = net; b.vz = -b.vz * 0.22f; b.vx *= 0.7f; }
       if (std::fabs(b.x) > gw - b.r) {
         b.x = (b.x > 0 ? 1.0f : -1.0f) * (gw - b.r);
-        b.vx = -b.vx * 0.4f;
+        b.vx = -b.vx * 0.38f; b.vz *= 0.85f;
       }
     } else {
-      recordImpact(m, b.x, line, std::fabs(b.vz), b.isBall);
       b.z = line - side * rz;
-      b.vz = -b.vz * 0.72f;
+      if ((side > 0 && b.vz > 0) || (side < 0 && b.vz < 0)) bounceZ(line);
     }
   }
 }
@@ -304,8 +378,6 @@ inline int step(Match& m, float dt) {
   m.impacts.clear();
   int sub = std::max(1, (int)std::ceil(dt / (1.0f / 480.0f)));
   float h = dt / sub;
-  float friction = std::exp(-1.15f * h);
-  float ballFriction = std::exp(-0.80f * h);  // disco leve desliza bem
   const float posts[4][2] = {
       {-Field::kGoalHalfWidth, -Field::kHalfLength}, {Field::kGoalHalfWidth, -Field::kHalfLength},
       {-Field::kGoalHalfWidth, Field::kHalfLength}, {Field::kGoalHalfWidth, Field::kHalfLength}};
@@ -313,19 +385,34 @@ inline int step(Match& m, float dt) {
     for (auto& b : m.bodies) {
       float slideMul = b.isBall ? 1.0f
                                 : 0.82f + materialAt(m.material[b.team]).slide * 0.045f;
-      float f = b.isBall ? ballFriction : std::exp(-1.15f * h / slideMul);
-      (void)friction;
-      if (b.isBall && m.lastTouchTeam >= 0 && std::fabs(b.spin) > 0.05f) {
-        // Efeito/curva: aceleracao lateral proporcional ao giro da bola-disco.
-        float curve = materialAt(m.material[m.lastTouchTeam]).curve * 0.006f;
-        b.vx += -b.vz * b.spin * curve * h * 60.0f * 0.016f;
-        b.vz += b.vx * b.spin * curve * h * 60.0f * 0.016f;
+      float sp = speed(b);
+      if (sp > 0.0f) {
+        // Atrito dependente da velocidade: arrasto ~v (feltro/veludo) +
+        // termo quadratico leve em alta velocidade + desaceleracao de
+        // rolamento constante (para sem "creep" no fim, como peca real).
+        float cLin = b.isBall ? 0.40f : 0.58f / slideMul;
+        float cQuad = b.isBall ? 0.10f : 0.16f / slideMul;
+        float roll = b.isBall ? 0.10f : 0.20f / slideMul;
+        float f = std::exp(-(cLin + cQuad * sp) * h);
+        b.vx *= f; b.vz *= f;
+        float sp2 = speed(b);
+        float sp3 = std::max(0.0f, sp2 - roll * h);
+        if (sp2 > 0.0f) { b.vx *= sp3 / sp2; b.vz *= sp3 / sp2; }
       }
-      b.vx *= f; b.vz *= f;
+      if (b.isBall && m.lastTouchTeam >= 0 && std::fabs(b.spin) > 0.05f) {
+        // Efeito (Magnus do disco girando): aceleracao perpendicular a
+        // velocidade, proporcional a giro x velocidade e ao material.
+        float curve = materialAt(m.material[m.lastTouchTeam]).curve * 0.0035f;
+        float ax = -b.vz * b.spin * curve;
+        float az = b.vx * b.spin * curve;
+        b.vx += ax * h; b.vz += az * h;
+      }
       if (speed(b) < 0.008f) { b.vx = 0; b.vz = 0; }
       b.x += b.vx * h; b.z += b.vz * h;
       b.angle += b.spin * h;
-      b.spin *= std::exp(-1.6f * h);
+      // Giro decai: disco-bola mantem efeito mais tempo que botao no feltro.
+      b.spin *= std::exp(-(b.isBall ? 1.05f : 2.1f) * h);
+      if (std::fabs(b.spin) < 0.01f) b.spin = 0;
     }
     for (size_t i = 0; i < m.bodies.size(); i++)
       for (size_t j = i + 1; j < m.bodies.size(); j++)

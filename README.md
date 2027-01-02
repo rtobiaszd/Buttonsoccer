@@ -265,3 +265,24 @@ botões com jogador em miniatura (uniforme, calção, chuteiras) sobre a
 base, sombras translúcidas, rastro no botão rápido e partículas de grama
 no chute forte. Sem gotas na lente (atrapalharia a visão).
 APK v0.10.0/versionCode 14.
+
+## Passada gráfica forte (v0.11.0)
+
+Shader por pixel com luz principal/preenchimento/ambiente hemisférico,
+duas luzes pontuais de refletores e especular por material (plástico,
+tecido, grama molhada com microtextura procedural, madeira com veio,
+metal), malhas mais suaves e detalhadas (botões, disco-bola, mini
+jogadores), oclusão de contato em gradiente, câmera com mola
+criticamente amortecida e física com atrito dependente de velocidade,
+efeito Magnus e restituição diferenciada. Botão "Realidade Aumentada"
+no menu (A/X alterna na partida, entorno virtual oculto no passthrough).
+Screenshots da loja regeneradas em store-assets/. APK
+v0.11.0/versionCode 15.
+
+## Inércia visual dos mini jogadores (v0.12.0)
+
+Os mini jogadores sobre os botões ganham sensação de peso: tronco e
+cabeça atrasam/inclinam contra o movimento do botão (pés firmes na
+base), braços balançam com a velocidade e há um balanço leve parado,
+dessincronizado por número/time. Só desenho — física, rede e regras
+inalteradas, custo desprezível no Quest. APK v0.12.0/versionCode 16.

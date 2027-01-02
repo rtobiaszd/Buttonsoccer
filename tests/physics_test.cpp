@@ -374,6 +374,96 @@ int main() {
     assert(std::fabs(normalizeAngle(cam3.target)) < 1e-6f);
     assert(std::fabs(cam3.target - cam3.yaw) <= kPi + 1e-6f);
   }
-  std::printf("OK: 20 testes de fisica/progressao/times/loja/som/giro (C++) passaram\n");
+  {  // 21. Fisica realista: atrito por velocidade, alambrado, efeito
+    // Restituicao diferenciada: bola viva, botao menos, pancada absorve
+    Body ball; ball.isBall = true;
+    Body disc; Body disc2;
+    assert(restitutionFor(ball, disc, 0.3f) > restitutionFor(disc, disc2, 0.3f));
+    assert(restitutionFor(ball, disc, 2.5f) < restitutionFor(ball, disc, 0.3f));
+    // Atrito: peca lenta para de vez (rolamento), rapida desliza longe
+    Match m = createMatch();
+    for (auto& b : m.bodies) if (!b.isBall) { b.x = b.x < 0 ? -0.8f : 0.8f; }
+    m.ball().x = 0; m.ball().z = 0.6f; m.ball().vz = -0.25f;
+    run(m, 3);
+    assert(speed(m.ball()) == 0.0f);            // parou, sem creep
+    assert(m.ball().z > -0.2f);                 // e nao foi longe
+    Match m2 = createMatch();
+    for (auto& b : m2.bodies) if (!b.isBall) { b.x = b.x < 0 ? -0.8f : 0.8f; }
+    m2.ball().x = 0; m2.ball().z = 0.9f; m2.ball().vz = -2.6f;
+    float z0 = m2.ball().z;
+    run(m2, 0.7f);
+    assert(z0 - m2.ball().z > 0.9f);            // rapida desliza bem
+    // Alambrado: rebate com perda normal E tangencial + giro induzido
+    Match m3 = createMatch();
+    for (auto& b : m3.bodies) if (!b.isBall) { b.x = 0; b.z = 1.1f; }
+    m3.ball().x = 0.70f; m3.ball().z = 0; m3.ball().vx = 1.6f; m3.ball().vz = 0.9f;
+    bool bounced = false;
+    for (float t = 0; t < 1.0f; t += 1.0f / 60.0f) {
+      step(m3, 1.0f / 60.0f);
+      if (m3.ball().vx < 0) { bounced = true; break; }
+    }
+    assert(bounced);
+    assert(std::fabs(m3.ball().vx) < 1.6f * 0.75f);   // perda normal
+    assert(std::fabs(m3.ball().vz) < 0.9f * 0.92f);   // perda tangencial
+    assert(std::fabs(m3.ball().spin) > 0.05f);        // raspao gera giro
+    // Efeito/curva: bola girando desvia para o lado do giro
+    Match m4 = createMatch();
+    for (auto& b : m4.bodies) if (!b.isBall) { b.x = b.x < 0 ? -0.8f : 0.8f; }
+    m4.ball().x = 0; m4.ball().z = 0.7f; m4.ball().vz = -1.4f;
+    m4.ball().spin = 9.0f; m4.lastTouchTeam = kPlayer;
+    run(m4, 0.8f);
+    assert(m4.ball().x > 0.015f);               // curvou (Magnus)
+    Match m5 = createMatch();
+    for (auto& b : m5.bodies) if (!b.isBall) { b.x = b.x < 0 ? -0.8f : 0.8f; }
+    m5.ball().x = 0; m5.ball().z = 0.7f; m5.ball().vz = -1.4f;
+    run(m5, 0.8f);
+    assert(std::fabs(m5.ball().x) < 0.002f);    // sem giro, vai reto
+    // Choque descentralizado transfere giro p/ bola e botao (atrito tang.)
+    Match m6 = createMatch();
+    Body* a = byId(m6, 18);
+    a->x = -0.10f; a->z = 0.10f;
+    m6.ball().x = 0.0f; m6.ball().z = 0.0f;
+    for (auto& b : m6.bodies)
+      if (!b.isBall && b.id != 18) { b.x = b.x < 0 ? -0.8f : 0.8f; b.z = 1.1f; }
+    flick(*a, 0.75f, -0.65f, 0.55f);
+    run(m6, 0.8f);
+    assert(std::fabs(m6.ball().spin) > 0.05f || std::fabs(a->spin) > 0.02f);
+  }
+  {  // 22. Camera: mola independente de fps, sem overshoot, zoom suave
+    using namespace orbitcam;
+    auto simulate = [](float hz) {
+      float v = 0, vel = 0;
+      for (float t = 0; t < 0.5f; t += 1.0f / hz)
+        v = smoothDamp(v, 1.0f, vel, kYawSmoothTime, 1.0f / hz, kYawMaxSpeed);
+      return v;
+    };
+    float at30 = simulate(30.0f), at120 = simulate(120.0f);
+    assert(std::fabs(at30 - at120) < 0.03f);    // mesmo resultado, fps diverso
+    assert(at30 > 0.85f && at30 <= 1.0f);       // chegou sem passar do alvo
+    // Giro em passos: velocidade angular limitada (conforto)
+    OrbitCam snap; snap.snap = true;
+    snap.update(1.0f, 1.0f / 60.0f, false);
+    float prev = snap.yaw, maxRate = 0;
+    for (int i = 0; i < 180; i++) {
+      snap.update(0.0f, 1.0f / 60.0f, false);
+      maxRate = std::max(maxRate, std::fabs(snap.yaw - prev) * 60.0f);
+      prev = snap.yaw;
+    }
+    assert(maxRate <= kYawMaxSpeed * 1.15f);
+    assert(std::fabs(snap.yaw - snap.target) < 0.001f);  // assentou exato
+    // Zoom: zona morta, limites, bloqueio e assentamento
+    ZoomCam z;
+    z.update(0.1f, 1.0f, false, 0.72f, 1.65f);
+    assert(z.target == 1.0f);
+    for (int i = 0; i < 240; i++) z.update(1.0f, 1.0f / 60.0f, false, 0.72f, 1.65f);
+    assert(z.target <= 1.65f && z.value > 1.55f && z.value <= 1.65f);
+    float heldTarget = z.target;
+    z.update(-1.0f, 1.0f, true, 0.72f, 1.65f);  // bloqueado na puxada
+    assert(z.target == heldTarget);
+    z.reset();
+    for (int i = 0; i < 240; i++) z.update(0.0f, 1.0f / 60.0f, false, 0.72f, 1.65f);
+    assert(std::fabs(z.value - 1.0f) < 0.001f);
+  }
+  std::printf("OK: 22 testes de fisica/progressao/times/loja/som/giro (C++) passaram\n");
   return 0;
 }

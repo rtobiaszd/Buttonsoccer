@@ -1,5 +1,9 @@
-// Renderizacao OpenGL ES 3 minima: malhas unitarias, cor chapada com luz
-// direcional simples e texto 3x5 desenhado como quads (sem fontes externas).
+// Renderizacao OpenGL ES 3: malhas unitarias, sombreamento por pixel
+// (luz principal + preenchimento + ambiente hemisferico + 2 luzes pontuais
+// com queda, especular Blinn-Phong por material e microtextura procedural
+// barata por hash/ruido no fragmento) e texto 3x5 como quads.
+// Sem shadow map (custo no Quest): sombra de contato radial com gradiente
+// + deslocamento coerente com a direcao da luz principal (ver shadow()).
 #pragma once
 #include <GLES3/gl3.h>
 #include <android/asset_manager.h>
@@ -68,6 +72,44 @@ inline Mat4 matBeam(Vec3 a, Vec3 b, float thickness) {
 
 struct Color { float r, g, b; };
 
+// Material fisico simples (API do Renderer via setMaterial/drawModel).
+// pattern: 0 nenhum, 1 grama, 2 madeira (veio), 3 tecido (trama),
+// 4 metal escovado, 5 sombra radial (alpha em gradiente), 6 pedra/asfalto,
+// 7 pele (ruido sutil). noiseScale = frequencia em 1/m no espaco de mundo.
+struct Material {
+  float roughness = 0.55f;   // 0 espelhado .. 1 fosco
+  float specular = 0.25f;    // intensidade do brilho especular
+  float noiseScale = 0.0f;
+  float noiseAmount = 0.0f;  // 0..~0.5 variacao procedural da cor
+  float emissive = 0.0f;     // fracao da cor emitida (neon, lampadas)
+  float pattern = 0.0f;
+};
+inline constexpr Material kMatDefault{};
+inline constexpr Material kMatPlastic{0.22f, 0.85f, 260.0f, 0.05f, 0.0f, 0.0f};
+inline constexpr Material kMatFabric{0.92f, 0.04f, 420.0f, 0.10f, 0.0f, 3.0f};
+inline constexpr Material kMatSkin{0.62f, 0.14f, 300.0f, 0.06f, 0.0f, 7.0f};
+inline constexpr Material kMatHair{0.85f, 0.08f, 500.0f, 0.12f, 0.0f, 3.0f};
+inline constexpr Material kMatGrassWet{0.34f, 0.62f, 190.0f, 0.34f, 0.0f, 1.0f};
+inline constexpr Material kMatWood{0.48f, 0.38f, 26.0f, 0.30f, 0.0f, 2.0f};
+inline constexpr Material kMatMetal{0.28f, 0.95f, 600.0f, 0.06f, 0.0f, 4.0f};
+inline constexpr Material kMatPaint{0.38f, 0.45f, 320.0f, 0.05f, 0.0f, 0.0f};
+inline constexpr Material kMatMatte{0.90f, 0.05f, 200.0f, 0.05f, 0.0f, 6.0f};
+inline constexpr Material kMatEmissive{0.60f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+inline constexpr Material kMatShadow{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 5.0f};
+inline constexpr Material kMatModel{0.72f, 0.18f, 60.0f, 0.05f, 0.0f, 6.0f};
+
+// Iluminacao da cena (por arena / realidade aumentada).
+struct Lighting {
+  Vec3 keyDir{0.35f, 0.85f, 0.40f};       // direcao PARA a luz principal
+  Color keyColor{0.92f, 0.90f, 0.84f};
+  Vec3 fillDir{-0.55f, 0.35f, -0.45f};    // preenchimento frio oposto
+  Color fillColor{0.20f, 0.24f, 0.32f};
+  Color skyColor{0.30f, 0.36f, 0.48f};    // hemisferio: ceu
+  Color groundColor{0.16f, 0.20f, 0.14f}; // hemisferio: chao/grama
+  Vec3 pointPos[2] = {{-2.9f, 2.9f, -3.1f}, {2.9f, 2.9f, -3.1f}};
+  Color pointColor[2] = {{0.55f, 0.52f, 0.42f}, {0.55f, 0.52f, 0.42f}};
+};
+
 struct Mesh {
   GLuint vbo = 0, ibo = 0;
   int indexCount = 0;
@@ -83,22 +125,121 @@ struct ModelMesh {
 
 class Renderer {
  public:
+  struct Loc {
+    GLint model = -1, viewProj = -1, color = -1, gamma = -1, alpha = -1,
+          tex = -1, eyePos = -1, mat = -1, mat2 = -1, keyDir = -1,
+          keyColor = -1, fillDir = -1, fillColor = -1, skyColor = -1,
+          groundColor = -1, pointPos = -1, pointColor = -1;
+  };
+  static void cacheLocations(GLuint prog, Loc& l) {
+    auto get = [&](const char* n) { return glGetUniformLocation(prog, n); };
+    l.model = get("uModel"); l.viewProj = get("uViewProj");
+    l.color = get("uColor"); if (l.color < 0) l.color = get("uTint");
+    l.gamma = get("uGamma"); l.alpha = get("uAlpha"); l.tex = get("uTex");
+    l.eyePos = get("uEyePos"); l.mat = get("uMat"); l.mat2 = get("uMat2");
+    l.keyDir = get("uKeyDir"); l.keyColor = get("uKeyColor");
+    l.fillDir = get("uFillDir"); l.fillColor = get("uFillColor");
+    l.skyColor = get("uSkyColor"); l.groundColor = get("uGroundColor");
+    l.pointPos = get("uPointPos"); l.pointColor = get("uPointColor");
+  }
   bool init() {
-    program_ = makeProgram(
+    // Fragmento comum: por pixel, com posicao de mundo/local.
+    const char* kShade =
+        "uniform vec3 uEyePos; uniform vec4 uMat; uniform vec2 uMat2;\n"
+        "uniform vec3 uKeyDir; uniform vec3 uKeyColor;\n"
+        "uniform vec3 uFillDir; uniform vec3 uFillColor;\n"
+        "uniform vec3 uSkyColor; uniform vec3 uGroundColor;\n"
+        "uniform vec3 uPointPos[2]; uniform vec3 uPointColor[2];\n"
+        "float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031);\n"
+        "  p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }\n"
+        "float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p);\n"
+        "  f = f * f * (3.0 - 2.0 * f);\n"
+        "  return mix(mix(hash12(i), hash12(i + vec2(1,0)), f.x),\n"
+        "             mix(hash12(i + vec2(0,1)), hash12(i + vec2(1,1)), f.x), f.y); }\n"
+        "vec3 shade(vec3 base, vec3 nIn, vec3 wpos, vec3 lpos, inout float alpha){\n"
+        "  vec3 n = normalize(nIn);\n"
+        "  float rough = clamp(uMat.x, 0.03, 1.0);\n"
+        "  float pattern = uMat2.y;\n"
+        "  if (pattern > 4.5 && pattern < 5.5) {  // sombra de contato radial\n"
+        "    float rr = length(lpos.xz);\n"
+        "    alpha *= pow(clamp(1.0 - rr, 0.0, 1.0), 1.7);\n"
+        "    return base; }\n"
+        "  float amt = uMat.w; float scale = max(uMat.z, 1.0);\n"
+        "  if (amt > 0.001) {\n"
+        "    float f = 0.0;\n"
+        "    if (pattern > 0.5 && pattern < 1.5) {          // grama: fios+manchas\n"
+        "      float blade = hash12(floor(wpos.xz * scale));\n"
+        "      float patch = vnoise(wpos.xz * 9.0);\n"
+        "      float mow = 0.5 + 0.5 * sin(wpos.z * 23.6);\n"
+        "      f = (blade - 0.5) * 0.9 + (patch - 0.5) * 0.7 + (mow - 0.5) * 0.18;\n"
+        "      n = normalize(n + vec3(blade - 0.5, 0.0, patch - 0.5) * 0.38);\n"
+        "    } else if (pattern > 1.5 && pattern < 2.5) {   // madeira: veio\n"
+        "      float warp = vnoise(wpos.xz * 7.0) * 2.6 + vnoise(wpos.zy * 11.0);\n"
+        "      float grain = sin((wpos.x * scale + warp) * 6.2831);\n"
+        "      float pore = hash12(floor(vec2(wpos.x * 700.0, wpos.z * 90.0)));\n"
+        "      f = grain * 0.55 + (pore - 0.5) * 0.35;\n"
+        "    } else if (pattern > 2.5 && pattern < 3.5) {   // tecido: trama\n"
+        "      float weave = sin(wpos.x * scale) * sin((wpos.y + wpos.z) * scale);\n"
+        "      f = weave * 0.6 + (vnoise(wpos.xz * 60.0) - 0.5) * 0.4;\n"
+        "    } else if (pattern > 3.5 && pattern < 4.5) {   // metal escovado\n"
+        "      f = sin(wpos.y * scale + vnoise(wpos.xz * 40.0) * 4.0) * 0.5;\n"
+        "    } else if (pattern > 5.5 && pattern < 6.5) {   // pedra/asfalto\n"
+        "      f = (vnoise(wpos.xz * scale * 0.35) - 0.5) * 1.1\n"
+        "        + (hash12(floor(wpos.xz * scale)) - 0.5) * 0.6;\n"
+        "    } else {                                       // generico/pele\n"
+        "      f = (vnoise(wpos.xz * scale * 0.22 + wpos.y * 13.0) - 0.5) * 1.2\n"
+        "        + (hash12(floor(wpos.xz * scale)) - 0.5) * 0.35;\n"
+        "    }\n"
+        "    base *= clamp(1.0 + f * amt, 0.55, 1.45);\n"
+        "  }\n"
+        "  vec3 v = normalize(uEyePos - wpos);\n"
+        "  if (dot(n, v) < 0.0) n = -n;  // faces internas de caixas finas\n"
+        "  vec3 hemi = mix(uGroundColor, uSkyColor, n.y * 0.5 + 0.5);\n"
+        "  float shin = mix(160.0, 7.0, rough * rough);\n"
+        "  float fres = 0.04 + 0.96 * pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 5.0);\n"
+        "  vec3 light = hemi;\n"
+        "  vec3 spec = vec3(0.0);\n"
+        "  for (int i = 0; i < 2; i++) {  // principal (i=0) + preenchimento\n"
+        "    vec3 ld = i == 0 ? normalize(uKeyDir) : normalize(uFillDir);\n"
+        "    vec3 lc = i == 0 ? uKeyColor : uFillColor;\n"
+        "    float wrap = clamp((dot(n, ld) + 0.22) / 1.22, 0.0, 1.0);\n"
+        "    light += lc * wrap;\n"
+        "    vec3 h = normalize(ld + v);\n"
+        "    spec += lc * pow(max(dot(n, h), 0.0), shin) * uMat.y\n"
+        "            * (0.30 + 0.70 * fres) * wrap;\n"
+        "  }\n"
+        "  for (int i = 0; i < 2; i++) {  // refletores: queda com a distancia\n"
+        "    vec3 toL = uPointPos[i] - wpos;\n"
+        "    float d = length(toL); vec3 ld = toL / max(d, 0.001);\n"
+        "    float atten = 1.0 / (1.0 + 0.16 * d * d);\n"
+        "    float diff = max(dot(n, ld), 0.0);\n"
+        "    light += uPointColor[i] * diff * atten;\n"
+        "    vec3 h = normalize(ld + v);\n"
+        "    spec += uPointColor[i] * pow(max(dot(n, h), 0.0), shin)\n"
+        "            * uMat.y * (0.30 + 0.70 * fres) * atten;\n"
+        "  }\n"
+        "  vec3 c = base * light + spec + base * uMat2.x;\n"
+        "  return min(c, vec3(1.25));\n"
+        "}\n";
+    std::string vs =
         "#version 300 es\n"
         "layout(location=0) in vec3 aPos;\n"
         "layout(location=1) in vec3 aNormal;\n"
         "uniform mat4 uModel; uniform mat4 uViewProj;\n"
-        "out vec3 vNormal;\n"
-        "void main(){ vNormal = mat3(uModel) * aNormal;\n"
-        "  gl_Position = uViewProj * uModel * vec4(aPos,1.0); }\n",
-        "#version 300 es\n"
-        "precision mediump float;\n"
-        "in vec3 vNormal; uniform vec3 uColor; uniform float uGamma; uniform float uAlpha; out vec4 oColor;\n"
-        "void main(){ vec3 n = normalize(vNormal);\n"
-        "  float diff = max(dot(n, normalize(vec3(0.35,0.85,0.4))), 0.0);\n"
-        "  vec3 c = uColor * (0.42 + 0.68 * diff);\n"
-        "  oColor = vec4(pow(c, vec3(uGamma)), uAlpha); }\n");
+        "out vec3 vNormal; out vec3 vWorld; out vec3 vLocal;\n"
+        "void main(){ vec4 w = uModel * vec4(aPos,1.0);\n"
+        "  vWorld = w.xyz; vLocal = aPos;\n"
+        "  vNormal = mat3(uModel) * aNormal;\n"
+        "  gl_Position = uViewProj * w; }\n";
+    std::string fs = std::string(
+        "#version 300 es\nprecision highp float;\n"
+        "in vec3 vNormal; in vec3 vWorld; in vec3 vLocal;\n"
+        "uniform vec3 uColor; uniform float uGamma; uniform float uAlpha;\n"
+        "out vec4 oColor;\n") + kShade +
+        "void main(){ float a = uAlpha;\n"
+        "  vec3 c = shade(uColor, vNormal, vWorld, vLocal, a);\n"
+        "  oColor = vec4(pow(max(c, vec3(0.0)), vec3(uGamma)), a); }\n";
+    program_ = makeProgram(vs.c_str(), fs.c_str());
     textProgram_ = makeProgram(
         "#version 300 es\n"
         "layout(location=0) in vec3 aPos;\n"
@@ -108,50 +249,90 @@ class Renderer {
         "precision mediump float;\n"
         "uniform vec3 uColor; uniform float uGamma; out vec4 oColor;\n"
         "void main(){ oColor = vec4(pow(uColor, vec3(uGamma)),1.0); }\n");
-    modelProgram_ = makeProgram(
+    std::string mvs =
         "#version 300 es\n"
         "layout(location=0) in vec3 aPos;\n"
         "layout(location=1) in vec3 aNormal;\n"
         "layout(location=2) in vec2 aUv;\n"
         "uniform mat4 uModel; uniform mat4 uViewProj;\n"
-        "out vec3 vNormal; out vec2 vUv;\n"
-        "void main(){ vNormal = mat3(uModel) * aNormal; vUv = aUv;\n"
-        "  gl_Position = uViewProj * uModel * vec4(aPos,1.0); }\n",
-        "#version 300 es\n"
-        "precision mediump float;\n"
-        "in vec3 vNormal; in vec2 vUv;\n"
+        "out vec3 vNormal; out vec3 vWorld; out vec3 vLocal; out vec2 vUv;\n"
+        "void main(){ vec4 w = uModel * vec4(aPos,1.0);\n"
+        "  vWorld = w.xyz; vLocal = aPos; vUv = aUv;\n"
+        "  vNormal = mat3(uModel) * aNormal;\n"
+        "  gl_Position = uViewProj * w; }\n";
+    std::string mfs = std::string(
+        "#version 300 es\nprecision highp float;\n"
+        "in vec3 vNormal; in vec3 vWorld; in vec3 vLocal; in vec2 vUv;\n"
         "uniform sampler2D uTex; uniform vec3 uTint; uniform float uGamma;\n"
-        "out vec4 oColor;\n"
-        "void main(){ vec3 n = normalize(vNormal);\n"
-        "  float diff = max(dot(n, normalize(vec3(0.35,0.85,0.4))), 0.0);\n"
-        "  vec3 c = texture(uTex, vUv).rgb * uTint * (0.42 + 0.68 * diff);\n"
-        "  oColor = vec4(pow(c, vec3(uGamma)), 1.0); }\n");
+        "out vec4 oColor;\n") + kShade +
+        "void main(){ float a = 1.0;\n"
+        "  vec3 base = texture(uTex, vUv).rgb * uTint;\n"
+        "  vec3 c = shade(base, vNormal, vWorld, vLocal, a);\n"
+        "  oColor = vec4(pow(max(c, vec3(0.0)), vec3(uGamma)), 1.0); }\n";
+    modelProgram_ = makeProgram(mvs.c_str(), mfs.c_str());
     if (!program_ || !textProgram_ || !modelProgram_) return false;
+    cacheLocations(program_, loc_);
+    cacheLocations(modelProgram_, modelLoc_);
+    // Malhas centrais mais densas/suaves; esfera leve p/ torcida/estrelas.
     box_ = makeBox();
-    cyl_ = makeCylinder(36);
-    button_ = makeLathe({{0.0f,-0.5f},{0.80f,-0.5f},{1.0f,-0.15f},{0.90f,0.28f},{0.64f,0.5f},{0.0f,0.5f}}, 40);
-    disc_ = makeLathe({{0.0f,-0.5f},{0.72f,-0.5f},{1.0f,-0.12f},{1.0f,0.12f},{0.72f,0.5f},{0.0f,0.5f}}, 36);
-    sphere_ = makeSphere(24, 16);
-    ring_ = makeRing(48);
+    cyl_ = makeLathe({{0.0f,-0.5f},{0.40f,-0.5f},{0.485f,-0.44f},{0.5f,-0.34f},
+                      {0.5f,0.34f},{0.485f,0.44f},{0.40f,0.5f},{0.0f,0.5f}}, 48);
+    button_ = makeLathe({{0.0f,-0.5f},{0.60f,-0.5f},{0.84f,-0.465f},{0.955f,-0.34f},
+                         {1.0f,-0.14f},{0.995f,0.04f},{0.945f,0.16f},{0.885f,0.22f},
+                         {0.90f,0.30f},{0.82f,0.42f},{0.66f,0.495f},{0.0f,0.5f}}, 72);
+    disc_ = makeLathe({{0.0f,-0.5f},{0.52f,-0.5f},{0.78f,-0.44f},{0.93f,-0.27f},
+                       {1.0f,-0.06f},{1.0f,0.06f},{0.93f,0.27f},{0.78f,0.44f},
+                       {0.52f,0.5f},{0.0f,0.5f}}, 64);
+    sphere_ = makeSphere(28, 20);
+    sphereLow_ = makeSphere(12, 8);
+    ring_ = makeRing(72);
     glGenBuffers(1, &textVbo_);
     return true;
   }
 
   void setGamma(float g) { gamma_ = g; }
+  void setEyePos(Vec3 eye) { eyePos_ = eye; }
+  void setMaterial(const Material& m) { material_ = m; }
+  const Material& material() const { return material_; }
+  void setLighting(const Lighting& l) { lighting_ = l; }
+  const Lighting& lighting() const { return lighting_; }
   void beginFrame(const Mat4& viewProj) {
     viewProj_ = viewProj;
+    material_ = kMatDefault;  // material nao vaza entre camadas (mesa/HUD)
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDisable(GL_BLEND);
   }
 
+  void applyShadeUniforms(const Loc& l, const Material& m) {
+    glUniform3f(l.eyePos, eyePos_.x, eyePos_.y, eyePos_.z);
+    glUniform4f(l.mat, m.roughness, m.specular, m.noiseScale, m.noiseAmount);
+    glUniform2f(l.mat2, m.emissive, m.pattern);
+    glUniform3f(l.keyDir, lighting_.keyDir.x, lighting_.keyDir.y, lighting_.keyDir.z);
+    glUniform3f(l.keyColor, lighting_.keyColor.r, lighting_.keyColor.g, lighting_.keyColor.b);
+    glUniform3f(l.fillDir, lighting_.fillDir.x, lighting_.fillDir.y, lighting_.fillDir.z);
+    glUniform3f(l.fillColor, lighting_.fillColor.r, lighting_.fillColor.g, lighting_.fillColor.b);
+    glUniform3f(l.skyColor, lighting_.skyColor.r, lighting_.skyColor.g, lighting_.skyColor.b);
+    glUniform3f(l.groundColor, lighting_.groundColor.r, lighting_.groundColor.g, lighting_.groundColor.b);
+    float pp[6] = {lighting_.pointPos[0].x, lighting_.pointPos[0].y, lighting_.pointPos[0].z,
+                   lighting_.pointPos[1].x, lighting_.pointPos[1].y, lighting_.pointPos[1].z};
+    float pc[6] = {lighting_.pointColor[0].r, lighting_.pointColor[0].g, lighting_.pointColor[0].b,
+                   lighting_.pointColor[1].r, lighting_.pointColor[1].g, lighting_.pointColor[1].b};
+    glUniform3fv(l.pointPos, 2, pp);
+    glUniform3fv(l.pointColor, 2, pc);
+  }
+
   void draw(const Mesh& mesh, const Mat4& model, Color color) {
+    draw(mesh, model, color, material_);
+  }
+  void draw(const Mesh& mesh, const Mat4& model, Color color, const Material& m) {
     glUseProgram(program_);
-    glUniformMatrix4fv(glGetUniformLocation(program_, "uModel"), 1, GL_FALSE, model.m);
-    glUniformMatrix4fv(glGetUniformLocation(program_, "uViewProj"), 1, GL_FALSE, viewProj_.m);
-    glUniform3f(glGetUniformLocation(program_, "uColor"), color.r, color.g, color.b);
-    glUniform1f(glGetUniformLocation(program_, "uGamma"), gamma_);
-    glUniform1f(glGetUniformLocation(program_, "uAlpha"), alpha_);
+    glUniformMatrix4fv(loc_.model, 1, GL_FALSE, model.m);
+    glUniformMatrix4fv(loc_.viewProj, 1, GL_FALSE, viewProj_.m);
+    glUniform3f(loc_.color, color.r, color.g, color.b);
+    glUniform1f(loc_.gamma, gamma_);
+    glUniform1f(loc_.alpha, alpha_);
+    applyShadeUniforms(loc_, m);
     glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (void*)0);
@@ -174,22 +355,63 @@ class Renderer {
     draw(disc_, matCompose(pos, rotY, {diameter * 0.5f, height, diameter * 0.5f}), c);
   }
   void sphere(Vec3 pos, float diameter, Color c) { draw(sphere_, matCompose(pos, 0, {diameter, diameter, diameter}), c); }
+  // Brilho eliptico suave (reflexo de refletor em superficie molhada):
+  // mesmo gradiente radial da sombra, mas aditivo e colorido.
+  void glowEllipse(Vec3 pos, float dx, float dz, Color c, float alpha) {
+    Material saved = material_;
+    beginAlpha(alpha, true);
+    draw(disc_, matCompose(pos, 0, {dx * 0.5f, 0.004f, dz * 0.5f}), c,
+         kMatShadow);
+    endAlpha();
+    material_ = saved;
+  }
+  // Esfera leve p/ multidao/estrelas (muitas instancias pequenas).
+  void sphereLow(Vec3 pos, float diameter, Color c) { draw(sphereLow_, matCompose(pos, 0, {diameter, diameter, diameter}), c); }
+  // Sombra de contato suave: disco eliptico com alpha radial em gradiente
+  // (sem shadow map). Quem chama desloca o centro contra a luz principal.
+  void shadow(Vec3 pos, float dx, float dz, float alpha, float rotY = 0) {
+    Material saved = material_;
+    beginAlpha(alpha, false);
+    draw(disc_, matCompose(pos, rotY, {dx * 0.5f, 0.004f, dz * 0.5f}),
+         {0.015f, 0.045f, 0.025f}, kMatShadow);
+    endAlpha();
+    material_ = saved;
+  }
   void ring(Vec3 pos, float diameter, Color c) { draw(ring_, matCompose(pos, 0, {diameter, 1, diameter}), c); }
   void beam(Vec3 a, Vec3 b, float thickness, Color c) { draw(box_, matBeam(a, b, thickness), c); }
   void ellipsoid(Vec3 pos, Vec3 scale, Color c) { draw(sphere_, matCompose(pos, 0, scale), c); }
   // Variantes translucidas leves (feixes de luz, reflexos, rastros, chuva):
   // blend aditivo opcional, sem escrever profundidade. Sem pos-processo.
+  // Translucidos sao emissivos (feixe/halo/reflexo nao apagam com a luz),
+  // exceto quando o material atual ja e o de sombra/grama molhada.
+  Material alphaMaterial() const {
+    Material m = material_;
+    if (m.pattern < 4.5f || m.pattern > 5.5f) {
+      m.emissive = std::max(m.emissive, 0.9f);
+      m.specular = 0.0f;
+      m.noiseAmount = 0.0f;
+    }
+    return m;
+  }
   void alphaBox(Vec3 pos, Vec3 scale, Color c, float alpha, bool additive = true, float rotY = 0) {
+    Material saved = material_; material_ = alphaMaterial();
     beginAlpha(alpha, additive); box(pos, scale, c, rotY); endAlpha();
+    material_ = saved;
   }
   void alphaDisc(Vec3 pos, float diameter, float height, Color c, float alpha, bool additive = true) {
+    Material saved = material_; material_ = alphaMaterial();
     beginAlpha(alpha, additive); disc(pos, diameter, height, c); endAlpha();
+    material_ = saved;
   }
   void alphaSphere(Vec3 pos, Vec3 scale, Color c, float alpha, bool additive = true) {
+    Material saved = material_; material_ = alphaMaterial();
     beginAlpha(alpha, additive); ellipsoid(pos, scale, c); endAlpha();
+    material_ = saved;
   }
   void alphaBeam(Vec3 a, Vec3 b, float thickness, Color c, float alpha, bool additive = true) {
+    Material saved = material_; material_ = alphaMaterial();
     beginAlpha(alpha, additive); beam(a, b, thickness, c); endAlpha();
+    material_ = saved;
   }
 
   void beginAlpha(float alpha, bool additive) {
@@ -319,19 +541,17 @@ class Renderer {
   }
 
   void drawModel(const ModelMesh& m, const Mat4& model,
-                 Color tint = {1, 1, 1}) {
+                 Color tint = {1, 1, 1}, const Material& mat = kMatModel) {
     if (!m.loaded) return;
     glUseProgram(modelProgram_);
-    glUniformMatrix4fv(glGetUniformLocation(modelProgram_, "uModel"), 1,
-                       GL_FALSE, model.m);
-    glUniformMatrix4fv(glGetUniformLocation(modelProgram_, "uViewProj"), 1,
-                       GL_FALSE, viewProj_.m);
-    glUniform3f(glGetUniformLocation(modelProgram_, "uTint"),
-                tint.r, tint.g, tint.b);
-    glUniform1f(glGetUniformLocation(modelProgram_, "uGamma"), gamma_);
+    glUniformMatrix4fv(modelLoc_.model, 1, GL_FALSE, model.m);
+    glUniformMatrix4fv(modelLoc_.viewProj, 1, GL_FALSE, viewProj_.m);
+    glUniform3f(modelLoc_.color, tint.r, tint.g, tint.b);
+    glUniform1f(modelLoc_.gamma, gamma_);
+    applyShadeUniforms(modelLoc_, mat);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m.tex);
-    glUniform1i(glGetUniformLocation(modelProgram_, "uTex"), 0);
+    glUniform1i(modelLoc_.tex, 0);
     glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 32, (void*)0);
@@ -347,11 +567,15 @@ class Renderer {
   }
 
  private:
+  Loc loc_, modelLoc_;
   GLuint program_ = 0, textProgram_ = 0, modelProgram_ = 0, textVbo_ = 0;
-  Mesh box_, cyl_, sphere_, ring_, button_, disc_;
+  Mesh box_, cyl_, sphere_, sphereLow_, ring_, button_, disc_;
   Mat4 viewProj_ = matIdentity();
   float gamma_ = 1.0f;
   float alpha_ = 1.0f;
+  Material material_ = kMatDefault;
+  Lighting lighting_;
+  Vec3 eyePos_{0, 1.6f, 0};
 
   static GLuint compile(GLenum type, const char* src) {
     GLuint sh = glCreateShader(type);
@@ -408,47 +632,25 @@ class Renderer {
     }
     return upload(v, idx);
   }
-  static Mesh makeCylinder(int seg) {
-    std::vector<float> v; std::vector<uint16_t> idx;
-    for (int i = 0; i <= seg; i++) {
-      float a = i / (float)seg * 6.2831853f;
-      Vec3 n{std::cos(a), 0, std::sin(a)};
-      pushVert(v, {n.x * 0.5f, -0.5f, n.z * 0.5f}, n);
-      pushVert(v, {n.x * 0.5f, 0.5f, n.z * 0.5f}, n);
-    }
-    for (int i = 0; i < seg; i++) {
-      uint16_t a = i * 2;
-      idx.insert(idx.end(), {a, (uint16_t)(a+2), (uint16_t)(a+1),
-                             (uint16_t)(a+1), (uint16_t)(a+2), (uint16_t)(a+3)});
-    }
-    for (int cap = 0; cap < 2; cap++) {
-      float y = cap ? 0.5f : -0.5f;
-      Vec3 n{0, cap ? 1.0f : -1.0f, 0};
-      uint16_t center = (uint16_t)(v.size() / 6);
-      pushVert(v, {0, y, 0}, n);
-      for (int i = 0; i <= seg; i++) {
-        float a = i / (float)seg * 6.2831853f;
-        pushVert(v, {std::cos(a) * 0.5f, y, std::sin(a) * 0.5f}, n);
-      }
-      for (int i = 0; i < seg; i++) {
-        uint16_t a = center + 1 + i;
-        if (cap) idx.insert(idx.end(), {center, (uint16_t)(a+1), a});
-        else idx.insert(idx.end(), {center, a, (uint16_t)(a+1)});
-      }
-    }
-    return upload(v, idx);
-  }
   // Superficie de revolucao a partir de perfil (raio 0..1, y -0.5..0.5).
+  // Normais suaves: media das normais dos segmentos vizinhos do perfil.
   static Mesh makeLathe(const std::vector<std::pair<float,float>>& profile, int seg) {
     std::vector<float> v; std::vector<uint16_t> idx;
     for (size_t p = 0; p < profile.size(); p++) {
       float r = profile[p].first, y = profile[p].second;
-      // Normal pelo segmento vizinho do perfil.
-      size_t q = p + 1 < profile.size() ? p + 1 : p - 1;
-      float dr = profile[q].first - r, dy = profile[q].second - y;
-      if (p + 1 >= profile.size()) { dr = -dr; dy = -dy; }
-      float nl = std::hypot(dy, dr); if (nl == 0) nl = 1;
-      float nr = dy / nl, ny = -dr / nl;
+      float nr = 0, ny = 0;
+      for (int side = -1; side <= 1; side += 2) {
+        long q = (long)p + side;
+        if (q < 0 || q >= (long)profile.size()) continue;
+        float dr = (profile[q].first - r) * side;
+        float dy = (profile[q].second - y) * side;
+        float nl = std::hypot(dy, dr);
+        if (nl == 0) continue;
+        nr += dy / nl; ny += -dr / nl;
+      }
+      float nl = std::hypot(nr, ny);
+      if (nl == 0) { nr = 0; ny = y > 0 ? 1.0f : -1.0f; }
+      else { nr /= nl; ny /= nl; }
       if (r == 0) { nr = 0; ny = y > 0 ? 1.0f : -1.0f; }
       for (int i = 0; i <= seg; i++) {
         float a = i / (float)seg * 6.2831853f;
@@ -480,19 +682,25 @@ class Renderer {
       }
     return upload(v, idx);
   }
+  // Anel plano com bisel (crista central levantada p/ pegar luz).
   static Mesh makeRing(int seg) {
     std::vector<float> v; std::vector<uint16_t> idx;
-    for (int i = 0; i <= seg; i++) {
-      float a = i / (float)seg * 6.2831853f;
-      float c = std::cos(a), s = std::sin(a);
-      pushVert(v, {c * 0.42f, 0, s * 0.42f}, {0, 1, 0});
-      pushVert(v, {c * 0.5f, 0, s * 0.5f}, {0, 1, 0});
-    }
-    for (int i = 0; i < seg; i++) {
-      uint16_t a = i * 2;
-      idx.insert(idx.end(), {a, (uint16_t)(a+2), (uint16_t)(a+1),
-                             (uint16_t)(a+1), (uint16_t)(a+2), (uint16_t)(a+3)});
-    }
+    const float rows[3][3] = {{0.40f, 0.0f, -0.55f},
+                              {0.45f, 0.014f, 0.0f},
+                              {0.50f, 0.0f, 0.55f}};  // raio, y, inclinacao normal
+    for (auto& row : rows)
+      for (int i = 0; i <= seg; i++) {
+        float a = i / (float)seg * 6.2831853f;
+        float c = std::cos(a), s = std::sin(a);
+        Vec3 n = normalize(Vec3{c * row[2], 1.0f, s * row[2]});
+        pushVert(v, {c * row[0], row[1], s * row[0]}, n);
+      }
+    for (int r = 0; r < 2; r++)
+      for (int i = 0; i < seg; i++) {
+        uint16_t a = (uint16_t)(r * (seg + 1) + i), b = (uint16_t)(a + seg + 1);
+        idx.insert(idx.end(), {a, b, (uint16_t)(a+1),
+                               (uint16_t)(a+1), b, (uint16_t)(b+1)});
+      }
     return upload(v, idx);
   }
 
